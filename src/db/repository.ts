@@ -8,6 +8,7 @@ import type {
   AdminPlayerSummary,
   AppNotification,
   BoardThemeId,
+  BotDifficulty,
   Currency,
   MatchHistoryEntry,
   MatchHistoryPlayer,
@@ -364,6 +365,7 @@ class DatabaseRepository {
         isIdentityVerified: true,
         isAgeVerified: true,
         isSuspended: false,
+        botDifficulty: 'medium',
         createdAt: new Date().toISOString()
       };
       this.memUsers.set(demoUser.id, demoUser);
@@ -499,6 +501,7 @@ class DatabaseRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_entry_limit_kz NUMERIC(18, 2);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_loss_limit_kz NUMERIC(18, 2);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS self_excluded_until TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_difficulty TEXT NOT NULL DEFAULT 'medium';
       ALTER TABLE match_history ADD COLUMN IF NOT EXISTS game_type TEXT NOT NULL DEFAULT 'ludo';
       ALTER TABLE transactions ADD COLUMN IF NOT EXISTS used_bonus_kz NUMERIC(18, 2) NOT NULL DEFAULT 0;
 
@@ -616,6 +619,7 @@ class DatabaseRepository {
       isIdentityVerified: Boolean(row.is_identity_verified ?? true),
       isAgeVerified: Boolean(row.is_age_verified ?? true),
       isSuspended: Boolean(row.is_suspended ?? false),
+      botDifficulty: row.bot_difficulty === 'hard' ? 'hard' : 'medium',
       createdAt: formatDatePtAo(row.created_at as string | Date)
     };
   }
@@ -835,6 +839,7 @@ class DatabaseRepository {
         isIdentityVerified: true,
         isAgeVerified: true,
         isSuspended: false,
+        botDifficulty: 'medium',
         createdAt: nowStr
       };
       this.memUsers.set(userId, user);
@@ -2090,6 +2095,25 @@ class DatabaseRepository {
     return res.rows[0] ? this.mapUserRow(res.rows[0]) : null;
   }
 
+  async adminSetUserBotDifficulty(
+    userId: string,
+    difficulty: BotDifficulty
+  ): Promise<User | null> {
+    const cleanDiff: BotDifficulty = difficulty === 'hard' ? 'hard' : 'medium';
+    if (!this.pool) {
+      const u = this.memUsers.get(userId);
+      if (!u) return null;
+      u.botDifficulty = cleanDiff;
+      return this.sanitizeUser(u);
+    }
+
+    const res = await this.pool.query(
+      `UPDATE users SET bot_difficulty = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [userId, cleanDiff]
+    );
+    return res.rows[0] ? this.mapUserRow(res.rows[0]) : null;
+  }
+
   // ---------- Admin Bonus Grant (Atomic SQL Transaction) ----------
 
   async adminGrantBonus(params: {
@@ -2433,6 +2457,7 @@ class DatabaseRepository {
         wins: u.wins,
         losses: u.losses,
         isSuspended: u.isSuspended,
+        botDifficulty: u.botDifficulty === 'hard' ? 'hard' : 'medium',
         createdAt: u.createdAt
       }));
 
@@ -2527,7 +2552,7 @@ class DatabaseRepository {
     const [usersRes, txRes, matchRes, tickRes, aggRes, jetAggRes, jetRoundsRes, biggestWinsRes] =
       await Promise.all([
         this.pool.query(
-          `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance, matches_played, wins, losses, is_suspended, created_at
+          `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance, matches_played, wins, losses, is_suspended, bot_difficulty, created_at
            FROM users ORDER BY created_at DESC LIMIT 200`
         ),
         this.pool.query(`SELECT * FROM transactions ORDER BY created_at DESC LIMIT 200`),
@@ -2613,6 +2638,7 @@ class DatabaseRepository {
       wins: Number(r.wins ?? 0),
       losses: Number(r.losses ?? 0),
       isSuspended: Boolean(r.is_suspended),
+      botDifficulty: r.bot_difficulty === 'hard' ? 'hard' : 'medium',
       createdAt: formatDatePtAo(r.created_at as string | Date)
     }));
 

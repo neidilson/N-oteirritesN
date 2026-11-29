@@ -26,12 +26,16 @@ import type {
   PalancaJetChatMessage,
   PalancaJetHistoryRound,
   PalancaJetPhase,
-  PalancaJetPublicState
+  PalancaJetPublicState,
+  BotDifficulty,
+  OnlineUserPresence
 } from './src/types/index.ts';
 import {
   SAFE_CELLS,
+  COLOR_START_CELL,
   canPieceMove,
   getNextPosition,
+  getStepsTravelled,
   hasPlayerWon,
   getRandomPositiveExpression,
   getRandomNegativeExpression
@@ -78,10 +82,12 @@ interface ClientMeta {
   ws: WebSocket;
   userId: string;
   userName: string;
+  userPhone: string;
   userAvatar: string;
   userCategory: PlayerCategory;
   isAdmin: boolean;
   roomId: string | null;
+  connectedAt: string;
 }
 
 const roomsMap = new Map<string, Room>();
@@ -108,7 +114,11 @@ const BOT_PROFILES = [
   { name: 'Bot Huambo (IA)', avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=BotHuambo&backgroundColor=eab308' }
 ];
 
-function createBotSlot(color: PlayerColor, botIndex: number): PlayerSlot {
+function createBotSlot(
+  color: PlayerColor,
+  botIndex: number,
+  difficulty: BotDifficulty = 'medium'
+): PlayerSlot {
   const profile = BOT_PROFILES[botIndex % BOT_PROFILES.length];
   return {
     userId: `bot_${color}_${Date.now()}_${botIndex}`,
@@ -117,6 +127,7 @@ function createBotSlot(color: PlayerColor, botIndex: number): PlayerSlot {
     color,
     isReady: true,
     isBot: true,
+    botDifficulty: difficulty,
     isConnected: true,
     pieces: createInitialPieces(color),
     category: 'Ouro'
@@ -184,6 +195,7 @@ function createEmptyRoom(params: {
   isPrivate: boolean;
   isDemo?: boolean;
   boardTheme?: BoardThemeId;
+  botDifficulty?: BotDifficulty;
 }): Room {
   const totalPot = params.betAmount * params.maxPlayers;
   const winnerPercent = platformConfig.winnerPercent;
@@ -206,6 +218,7 @@ function createEmptyRoom(params: {
     isPrivate: params.isPrivate,
     isDemo: params.isDemo,
     boardTheme: params.boardTheme || 'classic',
+    botDifficulty: params.botDifficulty || 'medium',
     status: 'WAITING',
     players: [],
     boardState: {
@@ -278,7 +291,8 @@ function sendToClient(ws: WebSocket, payload: unknown) {
   }
 }
 
-function getVisibleRoomsForUser(userId: string): Room[] {
+function getVisibleRoomsForUser(userId: string, isAdmin = false): Room[] {
+  if (isAdmin) return Array.from(roomsMap.values());
   return Array.from(roomsMap.values()).filter(
     (r) => !r.isPrivate || r.hostId === userId || r.players.some((p) => p.userId === userId)
   );
@@ -292,15 +306,85 @@ function getOnlineCount(): number {
   return Math.max(1, uniqueUsers.size);
 }
 
+function getOnlineUsersSnapshot(): {
+  onlineUsers: OnlineUserPresence[];
+  guestConnections: number;
+} {
+  const byUser = new Map<string, OnlineUserPresence>();
+  let guestConnections = 0;
+
+  for (const [clientWs, meta] of clientsMap.entries()) {
+    if (clientWs.readyState !== WebSocket.OPEN) continue;
+    if (!meta.userId) {
+      guestConnections += 1;
+      continue;
+    }
+
+    const room = meta.roomId ? roomsMap.get(meta.roomId) : undefined;
+    const existing = byUser.get(meta.userId);
+    if (!existing) {
+      byUser.set(meta.userId, {
+        userId: meta.userId,
+        name: meta.userName || 'Jogador',
+        phone: meta.userPhone || undefined,
+        avatar: meta.userAvatar,
+        category: meta.userCategory || 'Bronze',
+        isAdmin: meta.isAdmin,
+        connectionsCount: 1,
+        status: room ? 'IN_ROOM' : 'LOBBY',
+        roomId: room ? room.id : null,
+        roomName: room ? room.name : null,
+        roomCode: room ? room.code : null,
+        connectedAt: meta.connectedAt
+      });
+    } else {
+      existing.connectionsCount += 1;
+      existing.isAdmin = existing.isAdmin || meta.isAdmin;
+      if (!existing.phone && meta.userPhone) existing.phone = meta.userPhone;
+      if (room && !existing.roomId) {
+        existing.status = 'IN_ROOM';
+        existing.roomId = room.id;
+        existing.roomName = room.name;
+        existing.roomCode = room.code;
+      }
+      if (meta.connectedAt < existing.connectedAt) {
+        existing.connectedAt = meta.connectedAt;
+      }
+    }
+  }
+
+  const onlineUsers = Array.from(byUser.values()).sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'IN_ROOM' ? -1 : 1;
+    return a.name.localeCompare(b.name, 'pt-AO');
+  });
+
+  return { onlineUsers, guestConnections };
+}
+
+function broadcastAdminOnlineUsers() {
+  const snapshot = getOnlineUsersSnapshot();
+  const payload = JSON.stringify({
+    type: 'admin:online_users',
+    onlineUsers: snapshot.onlineUsers,
+    guestConnections: snapshot.guestConnections
+  });
+  for (const [ws, meta] of clientsMap.entries()) {
+    if (ws.readyState === WebSocket.OPEN && meta.isAdmin) {
+      ws.send(payload);
+    }
+  }
+}
+
 function broadcastRoomsList() {
   const onlineCount = getOnlineCount();
   for (const [ws, meta] of clientsMap.entries()) {
     sendToClient(ws, {
       type: 'rooms:list',
-      rooms: getVisibleRoomsForUser(meta.userId),
+      rooms: getVisibleRoomsForUser(meta.userId, meta.isAdmin),
       onlineCount
     });
   }
+  broadcastAdminOnlineUsers();
 }
 
 function broadcastRoomState(roomId: string) {
@@ -909,42 +993,145 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
   scheduleBotTurnIfNeeded(prevRoomId);
 }
 
-function chooseBestBotPiece(room: Room, botColor: PlayerColor, diceVal: number, eligible: number[]): number {
+function isPlayerBotControlled(player: PlayerSlot | undefined): boolean {
+  return Boolean(player && !player.resigned && (player.isBot || player.botAutoPlay));
+}
+
+function getEffectiveBotDifficulty(room: Room, player: PlayerSlot): BotDifficulty {
+  if (player.botDifficulty === 'hard' || player.botDifficulty === 'medium') {
+    return player.botDifficulty;
+  }
+  return room.botDifficulty === 'hard' ? 'hard' : 'medium';
+}
+
+function countThreatsAt(room: Room, botColor: PlayerColor, cellPos: number): number {
+  if (cellPos < 0 || cellPos > 51 || SAFE_CELLS.has(cellPos)) return 0;
+  let threats = 0;
+  for (const other of room.players) {
+    if (other.color === botColor || other.resigned) continue;
+    for (const op of other.pieces) {
+      if (op.position < 0 || op.position > 51) continue;
+      const dist = (cellPos - op.position + 52) % 52;
+      if (dist >= 1 && dist <= 6) {
+        const oppSteps = getStepsTravelled(other.color, op.position);
+        if (oppSteps + dist <= 50) {
+          threats += 1;
+        }
+      }
+    }
+  }
+  return threats;
+}
+
+function countTargetsAhead(room: Room, botColor: PlayerColor, cellPos: number): number {
+  if (cellPos < 0 || cellPos > 51) return 0;
+  const mySteps = getStepsTravelled(botColor, cellPos);
+  let targets = 0;
+  for (const other of room.players) {
+    if (other.color === botColor || other.resigned) continue;
+    for (const op of other.pieces) {
+      if (op.position < 0 || op.position > 51 || SAFE_CELLS.has(op.position)) continue;
+      const dist = (op.position - cellPos + 52) % 52;
+      if (dist >= 1 && dist <= 6 && mySteps + dist <= 50) {
+        targets += 1;
+      }
+    }
+  }
+  return targets;
+}
+
+function evaluateBotMoveScore(
+  room: Room,
+  botColor: PlayerColor,
+  piece: Piece,
+  diceVal: number,
+  difficulty: BotDifficulty
+): number {
+  const nextPos = getNextPosition(piece, diceVal);
+  let score = 0;
+
+  let captures = false;
+  let capturedSteps = 0;
+  if (nextPos >= 0 && nextPos <= 51 && !SAFE_CELLS.has(nextPos)) {
+    for (const other of room.players) {
+      if (other.color === botColor || other.resigned) continue;
+      for (const op of other.pieces) {
+        if (op.position === nextPos) {
+          captures = true;
+          capturedSteps = Math.max(capturedSteps, getStepsTravelled(other.color, op.position));
+        }
+      }
+    }
+  }
+
+  if (difficulty === 'medium') {
+    if (nextPos === 200) score += 200;
+    if (captures) score += 150;
+    if (piece.position === -1 && nextPos >= 0) score += 90;
+    if (SAFE_CELLS.has(nextPos)) score += 45;
+    if (nextPos >= 100 && nextPos <= 104) score += 65;
+    if (piece.position >= 0) score += getStepsTravelled(botColor, piece.position) * 0.5;
+    return score;
+  }
+
+  // HARD mode: deep tactical evaluation (captures prioritized by enemy progress, threat avoidance, stalking, safe exits)
   const botPlayer = room.players.find((p) => p.color === botColor);
-  if (!botPlayer) return eligible[0];
+  const activeCount = botPlayer
+    ? botPlayer.pieces.filter((p) => p.position >= 0 && p.position < 200).length
+    : 1;
+
+  if (nextPos === 200) score += 380;
+  if (captures) score += 260 + capturedSteps * 2.5;
+
+  const curThreats = countThreatsAt(room, botColor, piece.position);
+  const nextThreats = countThreatsAt(room, botColor, nextPos);
+
+  if (curThreats > 0 && nextThreats === 0) {
+    score += 115 * curThreats;
+  }
+  if (nextThreats > 0 && !captures) {
+    score -= 95 * nextThreats;
+    if (piece.position >= 0 && SAFE_CELLS.has(piece.position)) {
+      score -= 65;
+    }
+  }
+
+  if (nextPos >= 100 && nextPos <= 104) score += 135;
+  if (SAFE_CELLS.has(nextPos)) score += 75;
+  if (piece.position === -1 && nextPos >= 0) {
+    score += activeCount < 2 ? 165 : 120;
+  }
+  if (nextPos >= 0 && nextPos <= 51 && nextThreats === 0) {
+    const targets = countTargetsAhead(room, botColor, nextPos);
+    if (targets > 0) score += 45;
+  }
+  if (nextPos === COLOR_START_CELL[botColor] && captures) {
+    score += 30;
+  }
+  if (piece.position >= 0) {
+    score += getStepsTravelled(botColor, piece.position) * 1.15;
+  }
+
+  return score;
+}
+
+function chooseBestBotPiece(
+  room: Room,
+  botColor: PlayerColor,
+  diceVal: number,
+  eligible: number[],
+  difficulty: BotDifficulty = 'medium'
+): number {
+  const botPlayer = room.players.find((p) => p.color === botColor);
+  if (!botPlayer || eligible.length === 0) return eligible[0];
 
   let bestPieceId = eligible[0];
-  let bestScore = -999;
+  let bestScore = -99999;
 
   for (const pieceId of eligible) {
     const piece = botPlayer.pieces.find((p) => p.id === pieceId);
     if (!piece) continue;
-    const nextPos = getNextPosition(piece, diceVal);
-    let score = 0;
-
-    // 1. Highest priority: reaching the goal
-    if (nextPos === 200) score += 200;
-
-    // 2. Capturing an opponent piece
-    if (nextPos >= 0 && nextPos <= 51 && !SAFE_CELLS.has(nextPos)) {
-      const captures = room.players.some(
-        (other) => other.color !== botColor && other.pieces.some((op) => op.position === nextPos)
-      );
-      if (captures) score += 150;
-    }
-
-    // 3. Leaving yard on 6
-    if (piece.position === -1 && nextPos >= 0) score += 90;
-
-    // 4. Landing on a safe star cell
-    if (SAFE_CELLS.has(nextPos)) score += 45;
-
-    // 5. Entering home straight lane
-    if (nextPos >= 100 && nextPos <= 104) score += 65;
-
-    // 6. Advance furthest piece slightly faster
-    if (piece.position >= 0) score += piece.position * 0.5;
-
+    const score = evaluateBotMoveScore(room, botColor, piece, diceVal, difficulty);
     if (score > bestScore) {
       bestScore = score;
       bestPieceId = pieceId;
@@ -952,6 +1139,30 @@ function chooseBestBotPiece(room: Room, botColor: PlayerColor, diceVal: number, 
   }
 
   return bestPieceId;
+}
+
+function rollBotDice(room: Room, activeBot: PlayerSlot, difficulty: BotDifficulty): number {
+  const d1 = Math.floor(Math.random() * 6) + 1;
+  if (difficulty !== 'hard') return d1;
+
+  // In HARD mode, ~40% of turns pick the stronger of two fair rolls so the bot stays genuinely challenging
+  if (Math.random() > 0.42) return d1;
+
+  const d2 = Math.floor(Math.random() * 6) + 1;
+  if (d1 === d2) return d1;
+
+  const scoreForRoll = (val: number): number => {
+    const eligible = activeBot.pieces.filter((p) => canPieceMove(p, val));
+    if (eligible.length === 0) return -500;
+    let maxS = -99999;
+    for (const p of eligible) {
+      const s = evaluateBotMoveScore(room, activeBot.color, p, val, 'hard');
+      if (s > maxS) maxS = s;
+    }
+    return maxS + (val === 6 ? 40 : 0);
+  };
+
+  return scoreForRoll(d2) > scoreForRoll(d1) ? d2 : d1;
 }
 
 function scheduleBotTurnIfNeeded(roomId: string) {
@@ -965,21 +1176,53 @@ function scheduleBotTurnIfNeeded(roomId: string) {
   if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer || room.players.length < 2) return;
 
   const activePlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
-  if (!activePlayer || !activePlayer.isBot || activePlayer.resigned) return;
+  if (!isPlayerBotControlled(activePlayer)) return;
+
+  // If the player already rolled manually before Admin activated auto-bot, execute the move immediately
+  if (room.boardState.hasRolled && room.boardState.eligiblePieces.length > 0 && activePlayer) {
+    const moveTimer = setTimeout(() => {
+      const preMoveRoom = roomsMap.get(roomId);
+      if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer) return;
+      const movingBot = preMoveRoom.players.find((p) => p.color === preMoveRoom.boardState.currentTurnColor);
+      if (!isPlayerBotControlled(movingBot) || !movingBot || !preMoveRoom.boardState.hasRolled) return;
+
+      const difficulty = getEffectiveBotDifficulty(preMoveRoom, movingBot);
+      const chosenPieceId = chooseBestBotPiece(
+        preMoveRoom,
+        movingBot.color,
+        preMoveRoom.boardState.diceValue,
+        preMoveRoom.boardState.eligiblePieces,
+        difficulty
+      );
+      const afterMoveRoom = executeMoveOnRoom(preMoveRoom, movingBot.color, chosenPieceId);
+      roomsMap.set(roomId, afterMoveRoom);
+      broadcastRoomState(roomId);
+      if (afterMoveRoom.status === 'FINISHED') {
+        void settleFinishedRoomIfNeeded(afterMoveRoom);
+        broadcastRoomsList();
+      } else {
+        scheduleBotTurnIfNeeded(roomId);
+      }
+    }, 150);
+    botTurnTimeouts.set(roomId, moveTimer);
+    return;
+  }
 
   // Step 1: Fast snappy Bot dice roll
   const rollDelay = setTimeout(() => {
     const curRoom = roomsMap.get(roomId);
     if (!curRoom || curRoom.status !== 'PLAYING' || curRoom.boardState.winner || curRoom.boardState.surrenderOffer) return;
     const bot = curRoom.players.find((p) => p.color === curRoom.boardState.currentTurnColor);
-    if (!bot || !bot.isBot || curRoom.boardState.hasRolled || curRoom.boardState.isRolling) return;
+    if (!isPlayerBotControlled(bot) || !bot || curRoom.boardState.hasRolled || curRoom.boardState.isRolling) return;
 
+    const difficulty = getEffectiveBotDifficulty(curRoom, bot);
+    const diffLabel = difficulty === 'hard' ? 'Difícil' : 'Médio';
     const rollingRoom: Room = {
       ...curRoom,
       boardState: {
         ...curRoom.boardState,
         isRolling: true,
-        lastAction: `🤖 ${bot.name} lançou o dado...`
+        lastAction: `🤖 ${bot.name} (${diffLabel}) lançou o dado...`
       }
     };
     roomsMap.set(roomId, rollingRoom);
@@ -990,9 +1233,10 @@ function scheduleBotTurnIfNeeded(roomId: string) {
       const latestRoom = roomsMap.get(roomId);
       if (!latestRoom || latestRoom.status !== 'PLAYING' || latestRoom.boardState.winner || latestRoom.boardState.surrenderOffer) return;
       const activeBot = latestRoom.players.find((p) => p.color === latestRoom.boardState.currentTurnColor);
-      if (!activeBot || !activeBot.isBot) return;
+      if (!isPlayerBotControlled(activeBot) || !activeBot) return;
 
-      const diceVal = Math.floor(Math.random() * 6) + 1;
+      const activeDiff = getEffectiveBotDifficulty(latestRoom, activeBot);
+      const diceVal = rollBotDice(latestRoom, activeBot, activeDiff);
       const eligible = activeBot.pieces.filter((p) => canPieceMove(p, diceVal)).map((p) => p.id);
 
       if (eligible.length === 0) {
@@ -1028,13 +1272,15 @@ function scheduleBotTurnIfNeeded(roomId: string) {
         const preMoveRoom = roomsMap.get(roomId);
         if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer) return;
         const movingBot = preMoveRoom.players.find((p) => p.color === preMoveRoom.boardState.currentTurnColor);
-        if (!movingBot || !movingBot.isBot || !preMoveRoom.boardState.hasRolled) return;
+        if (!isPlayerBotControlled(movingBot) || !movingBot || !preMoveRoom.boardState.hasRolled) return;
 
+        const moveDiff = getEffectiveBotDifficulty(preMoveRoom, movingBot);
         const chosenPieceId = chooseBestBotPiece(
           preMoveRoom,
           movingBot.color,
           preMoveRoom.boardState.diceValue,
-          preMoveRoom.boardState.eligiblePieces
+          preMoveRoom.boardState.eligiblePieces,
+          moveDiff
         );
         const afterMoveRoom = executeMoveOnRoom(preMoveRoom, movingBot.color, chosenPieceId);
         roomsMap.set(roomId, afterMoveRoom);
@@ -1694,6 +1940,15 @@ async function startServer() {
         res.status(400).json({ error: result.error });
         return;
       }
+      for (const meta of clientsMap.values()) {
+        if (meta.userId === result.user.id) {
+          meta.userName = result.user.name;
+          meta.userPhone = result.user.phone;
+          meta.userAvatar = result.user.avatar;
+          meta.userCategory = result.user.category;
+        }
+      }
+      broadcastAdminOnlineUsers();
       await pushUserSync(result.user.id);
       res.json({ user: result.user });
     } catch (err) {
@@ -2204,6 +2459,61 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/admin/users/:userId/bot-difficulty', requireAdmin, async (req, res) => {
+    try {
+      const rawDiff = String(req.body?.difficulty || '');
+      if (rawDiff !== 'medium' && rawDiff !== 'hard') {
+        res.status(400).json({ error: 'Dificuldade inválida. Escolha Médio ou Difícil.' });
+        return;
+      }
+      const difficulty: BotDifficulty = rawDiff;
+      const user = await db.adminSetUserBotDifficulty(String(req.params.userId), difficulty);
+      if (!user) {
+        res.status(404).json({ error: 'Jogador não encontrado.' });
+        return;
+      }
+
+      // Immediately propagate to any active room hosted by or containing this user
+      let touchedRooms = false;
+      for (const [rId, rm] of roomsMap.entries()) {
+        const containsUser = rm.hostId === user.id || rm.players.some((p) => p.userId === user.id);
+        if (!containsUser) continue;
+        const updatedPlayers = rm.players.map((p) => {
+          if (p.isBot) {
+            return { ...p, botDifficulty: difficulty };
+          }
+          if (p.userId === user.id && p.botAutoPlay) {
+            return { ...p, botDifficulty: difficulty };
+          }
+          return p;
+        });
+        roomsMap.set(rId, {
+          ...rm,
+          botDifficulty: difficulty,
+          players: updatedPlayers
+        });
+        broadcastRoomState(rId);
+        scheduleBotTurnIfNeeded(rId);
+        touchedRooms = true;
+      }
+      if (touchedRooms) {
+        broadcastRoomsList();
+      }
+
+      await pushUserSync(user.id);
+      const overview = await db.getAdminOverview();
+      res.json({ user, overview });
+    } catch (err) {
+      console.error('[N – API] bot-difficulty user error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar dificuldade do bot para o jogador.' });
+    }
+  });
+
+  app.get('/api/admin/online-users', requireAdmin, (_req, res) => {
+    const snapshot = getOnlineUsersSnapshot();
+    res.json(snapshot);
+  });
+
   app.put('/api/admin/payment-settings', requireAdmin, async (req, res) => {
     try {
       const updated = await db.savePaymentSettings(req.body || {});
@@ -2295,12 +2605,15 @@ async function startServer() {
       ws,
       userId: '',
       userName: 'Jogador',
+      userPhone: '',
       userAvatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=KingLudo',
       userCategory: 'Bronze',
       isAdmin: false,
-      roomId: null
+      roomId: null,
+      connectedAt: new Date().toISOString()
     };
     clientsMap.set(ws, meta);
+    broadcastAdminOnlineUsers();
 
     ws.on('message', async (raw) => {
       let msg: Record<string, unknown>;
@@ -2311,6 +2624,17 @@ async function startServer() {
       }
 
       const type = String(msg.type || '');
+
+      if (type === 'admin:online_sync') {
+        if (!meta.isAdmin) return;
+        const snapshot = getOnlineUsersSnapshot();
+        sendToClient(ws, {
+          type: 'admin:online_users',
+          onlineUsers: snapshot.onlineUsers,
+          guestConnections: snapshot.guestConnections
+        });
+        return;
+      }
 
       if (type === 'auth:hello') {
         const tokenClaims = verifySessionToken(
@@ -2324,11 +2648,19 @@ async function startServer() {
           if (dbUser) {
             meta.userId = dbUser.id;
             meta.userName = dbUser.name;
+            meta.userPhone = dbUser.phone;
             meta.userAvatar = dbUser.avatar;
             meta.userCategory = dbUser.category;
+          } else if (tokenClaims.isAdmin) {
+            meta.userId = tokenClaims.userId || 'admin_n';
+            meta.userName = 'Administrador N';
           }
         }
         meta.isAdmin = Boolean(tokenClaims?.isAdmin || adminClaims?.isAdmin);
+        if (meta.isAdmin && !meta.userId && adminClaims) {
+          meta.userId = adminClaims.userId || 'admin_n';
+          meta.userName = 'Administrador N';
+        }
 
         if (meta.userId) {
           // Reconnect to room if already seated in one
@@ -2361,7 +2693,7 @@ async function startServer() {
         });
         sendToClient(ws, {
           type: 'rooms:list',
-          rooms: getVisibleRoomsForUser(meta.userId),
+          rooms: getVisibleRoomsForUser(meta.userId, meta.isAdmin),
           onlineCount: getOnlineCount()
         });
         sendToClient(ws, {
@@ -2437,7 +2769,7 @@ async function startServer() {
       if (type === 'rooms:sync') {
         sendToClient(ws, {
           type: 'rooms:list',
-          rooms: getVisibleRoomsForUser(meta.userId),
+          rooms: getVisibleRoomsForUser(meta.userId, meta.isAdmin),
           onlineCount: getOnlineCount()
         });
         return;
@@ -2468,6 +2800,8 @@ async function startServer() {
         const boardTheme: BoardThemeId = unlocked.includes(requestedTheme) ? requestedTheme : 'classic';
         const roomName = String(msg.name || '').trim() || (withBots ? 'Duelo contra Bot (IA)' : 'Mesa Privada com Amigos');
 
+        const userBotDiff: BotDifficulty = dbUser?.botDifficulty === 'hard' ? 'hard' : 'medium';
+
         const roomId = `room_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const code = generateRoomCode();
 
@@ -2481,7 +2815,8 @@ async function startServer() {
           betAmount,
           isPrivate,
           isDemo,
-          boardTheme
+          boardTheme,
+          botDifficulty: userBotDiff
         });
 
         roomsMap.set(room.id, room);
@@ -2503,7 +2838,7 @@ async function startServer() {
           } else {
             openColors = ALL_COLORS.filter((c) => !usedColors.has(c)).slice(0, finalRoom.maxPlayers - finalRoom.players.length);
           }
-          const botSlots = openColors.map((c, idx) => createBotSlot(c, idx));
+          const botSlots = openColors.map((c, idx) => createBotSlot(c, idx, userBotDiff));
           const allPlayers = [...finalRoom.players, ...botSlots];
           const pot = finalRoom.betAmount * allPlayers.length;
           const wPct = finalRoom.winnerPercent ?? platformConfig.winnerPercent;
@@ -2597,8 +2932,8 @@ async function startServer() {
         const roomId = String(msg.roomId || meta.roomId || '');
         const room = roomsMap.get(roomId);
         if (!room) return;
-        if (room.hostId !== meta.userId) {
-          sendToClient(ws, { type: 'error', message: 'Apenas o anfitrião pode adicionar um Bot na sala.' });
+        if (room.hostId !== meta.userId && !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Apenas o anfitrião ou Administrador pode adicionar um Bot na sala.' });
           return;
         }
         if (room.players.length >= room.maxPlayers) {
@@ -2606,13 +2941,22 @@ async function startServer() {
           return;
         }
 
+        const requestedDiff: BotDifficulty =
+          meta.isAdmin && msg.difficulty === 'hard'
+            ? 'hard'
+            : meta.isAdmin && msg.difficulty === 'medium'
+            ? 'medium'
+            : room.botDifficulty === 'hard'
+            ? 'hard'
+            : 'medium';
+
         const allowedColors = getAvailableColors(room.maxPlayers);
         const usedColors = new Set(room.players.map((p) => p.color));
         const nextColor = allowedColors.find((c) => !usedColors.has(c));
         if (!nextColor) return;
 
         const botIndex = room.players.filter((p) => p.isBot).length;
-        const botSlot = createBotSlot(nextColor, botIndex);
+        const botSlot = createBotSlot(nextColor, botIndex, requestedDiff);
         const updatedPlayers = [...room.players, botSlot];
         const shouldStart = updatedPlayers.length >= room.maxPlayers || (room.maxPlayers === 2 && updatedPlayers.length >= 2);
 
@@ -2634,7 +2978,7 @@ async function startServer() {
               id: `sys_addbot_${Date.now()}`,
               userId: 'system',
               userName: 'N – Sistema',
-              text: `${botSlot.name} foi adicionado à mesa pelo anfitrião.`,
+              text: `${botSlot.name} foi adicionado à mesa.`,
               timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
               isSystem: true
             }
@@ -2645,6 +2989,141 @@ async function startServer() {
         broadcastRoomState(room.id);
         broadcastRoomsList();
         scheduleBotTurnIfNeeded(room.id);
+        return;
+      }
+
+      if (type === 'room:set_player_bot_mode') {
+        if (!meta.userId || !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Apenas o Administrador pode alterar o modo de bot por jogador.' });
+          return;
+        }
+        const roomId = String(msg.roomId || meta.roomId || '');
+        const targetUserId = String(msg.targetUserId || '');
+        const rawMode = String(msg.mode || '');
+        if (!targetUserId || !['off', 'medium', 'hard'].includes(rawMode)) return;
+
+        const room = roomsMap.get(roomId);
+        if (!room) return;
+
+        const targetPlayer = room.players.find((p) => p.userId === targetUserId);
+        if (!targetPlayer) return;
+
+        const mode = rawMode as 'off' | 'medium' | 'hard';
+        const effectiveDifficulty: BotDifficulty = mode === 'hard' ? 'hard' : 'medium';
+
+        const updatedPlayers = room.players.map((p) => {
+          if (p.userId !== targetUserId) return p;
+          if (p.isBot) {
+            return {
+              ...p,
+              botDifficulty: effectiveDifficulty
+            };
+          }
+          if (mode === 'off') {
+            return {
+              ...p,
+              botAutoPlay: false
+            };
+          }
+          return {
+            ...p,
+            botAutoPlay: true,
+            botDifficulty: effectiveDifficulty
+          };
+        });
+
+        const modeText =
+          targetPlayer.isBot
+            ? `Bot ${targetPlayer.name} definido para modo ${effectiveDifficulty === 'hard' ? 'Difícil' : 'Médio'}.`
+            : mode === 'off'
+            ? `Bot automático desativado para ${targetPlayer.name} (modo manual).`
+            : `Administrador ativou Bot (${effectiveDifficulty === 'hard' ? 'Difícil' : 'Médio'}) para ${targetPlayer.name}.`;
+
+        const updatedRoom: Room = {
+          ...room,
+          players: updatedPlayers,
+          boardState: {
+            ...room.boardState,
+            lastAction: modeText
+          },
+          chat: [
+            ...room.chat.slice(-80),
+            {
+              id: `sys_botmode_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              userId: 'system',
+              userName: 'N – Admin',
+              text: modeText,
+              timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+              isSystem: true
+            }
+          ]
+        };
+
+        if (mode === 'off' && room.boardState.currentTurnColor === targetPlayer.color) {
+          clearRoomTimers(roomId);
+        }
+
+        roomsMap.set(roomId, updatedRoom);
+        broadcastRoomState(roomId);
+        broadcastRoomsList();
+        scheduleBotTurnIfNeeded(roomId);
+        return;
+      }
+
+      if (type === 'room:set_room_bot_mode') {
+        if (!meta.userId || !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Apenas o Administrador pode alterar a dificuldade dos bots da sala.' });
+          return;
+        }
+        const roomId = String(msg.roomId || meta.roomId || '');
+        const mode: BotDifficulty = msg.mode === 'hard' ? 'hard' : 'medium';
+        const applyToAllPlayers = Boolean(msg.applyToAllPlayers);
+        const room = roomsMap.get(roomId);
+        if (!room) return;
+
+        const updatedPlayers = room.players.map((p) => {
+          if (p.isBot) {
+            return { ...p, botDifficulty: mode };
+          }
+          if (applyToAllPlayers) {
+            return { ...p, botAutoPlay: true, botDifficulty: mode };
+          }
+          if (p.botAutoPlay) {
+            return { ...p, botDifficulty: mode };
+          }
+          return p;
+        });
+
+        const diffLabel = mode === 'hard' ? 'Difícil' : 'Médio';
+        const msgText = applyToAllPlayers
+          ? `Administrador ativou Bot Modo ${diffLabel} para todos os jogadores da mesa.`
+          : `Administrador definiu o nível dos Bots da sala para Modo ${diffLabel}.`;
+
+        const updatedRoom: Room = {
+          ...room,
+          botDifficulty: mode,
+          players: updatedPlayers,
+          boardState: {
+            ...room.boardState,
+            lastAction: msgText
+          },
+          chat: [
+            ...room.chat.slice(-80),
+            {
+              id: `sys_roombot_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              userId: 'system',
+              userName: 'N – Admin',
+              text: msgText,
+              timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+              isSystem: true
+            }
+          ]
+        };
+
+        roomsMap.set(roomId, updatedRoom);
+        broadcastRoomState(roomId);
+        broadcastRoomsList();
+        scheduleBotTurnIfNeeded(roomId);
         return;
       }
 
@@ -2754,7 +3233,7 @@ async function startServer() {
         if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer) return;
 
         const currentPlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
-        if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned) return;
+        if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned || currentPlayer.botAutoPlay) return;
         if (room.boardState.hasRolled || room.boardState.isRolling) return;
 
         const existingTimer = rollingTimeouts.get(roomId);
@@ -2825,7 +3304,7 @@ async function startServer() {
         if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer) return;
 
         const currentPlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
-        if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned) return;
+        if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned || currentPlayer.botAutoPlay) return;
         if (!room.boardState.hasRolled) return;
         if (!room.boardState.eligiblePieces.includes(pieceIndex)) return;
 

@@ -17,7 +17,9 @@ import {
   AppNotification,
   PalancaJetBet,
   PalancaJetChatMessage,
-  PalancaJetPublicState
+  PalancaJetPublicState,
+  BotDifficulty,
+  OnlineUserPresence
 } from '../types';
 import { soundManager } from '../utils/soundEffects';
 import { getNextPosition } from '../utils/ludoRules';
@@ -54,6 +56,8 @@ interface GameContextType {
   rankingList: RankingPlayer[];
   refreshRanking: () => Promise<void>;
   adminOverview: AdminOverview | null;
+  onlineUsers: OnlineUserPresence[];
+  guestConnectionsCount: number;
   refreshAdminOverview: () => Promise<void>;
   exchangeRate: { usdToKz: number; updatedAt: string; source: string };
   isMuted: boolean;
@@ -86,7 +90,9 @@ interface GameContextType {
     reference: string;
     proofUrl?: string;
   }) => Promise<ActionResult>;
-  addBotToRoom: () => void;
+  addBotToRoom: (difficulty?: BotDifficulty, roomId?: string) => void;
+  setPlayerBotMode: (targetUserId: string, mode: 'off' | BotDifficulty, roomId?: string) => void;
+  setRoomBotMode: (mode: BotDifficulty, applyToAllPlayers?: boolean, roomId?: string) => void;
   startMatch: () => void;
   leaveCurrentRoom: () => void;
   restartMatch: () => void;
@@ -127,6 +133,7 @@ interface GameContextType {
   }) => Promise<ActionResult>;
   adminReplySupport: (ticketId: string, text: string) => Promise<ActionResult>;
   adminToggleUserSuspension: (userId: string) => Promise<ActionResult>;
+  adminSetUserBotDifficulty: (userId: string, difficulty: BotDifficulty) => Promise<ActionResult>;
   // Payment Receiving Settings (Admin editable IBAN, Express, USDT)
   paymentSettings: PaymentSettings;
   updatePaymentSettings: (settings: Partial<PaymentSettings>) => Promise<ActionResult>;
@@ -387,6 +394,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [rooms, setRooms] = useState<Room[]>([]);
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [onlineCount, setOnlineCount] = useState<number>(1);
+  const [onlineUsers, setOnlineUsers] = useState<OnlineUserPresence[]>([]);
+  const [guestConnectionsCount, setGuestConnectionsCount] = useState<number>(0);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [roomError, setRoomError] = useState<string | null>(null);
   const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
@@ -492,13 +501,22 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshAdminOverview = useCallback(async () => {
     const token = adminTokenRef.current;
     if (!token) return;
-    const res = await apiJson<{ overview: AdminOverview }>('/api/admin/overview', { token });
+    const [res, onlineRes] = await Promise.all([
+      apiJson<{ overview: AdminOverview }>('/api/admin/overview', { token }),
+      apiJson<{ onlineUsers: OnlineUserPresence[]; guestConnections: number }>('/api/admin/online-users', { token })
+    ]);
     if (res.ok && res.data.overview) {
       setAdminOverview(res.data.overview);
     } else if (!res.ok && (res.status === 401 || res.status === 403)) {
       writeStoredToken(ADMIN_TOKEN_STORAGE_KEY, null);
       setAdminToken(null);
       setIsAdminUnlocked(false);
+      setOnlineUsers([]);
+      setGuestConnectionsCount(0);
+    }
+    if (onlineRes.ok) {
+      setOnlineUsers(onlineRes.data.onlineUsers || []);
+      setGuestConnectionsCount(Number(onlineRes.data.guestConnections || 0));
     }
   }, []);
 
@@ -763,6 +781,14 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
 
+        if (type === 'admin:online_users') {
+          if (isAdminUnlockedRef.current || adminTokenRef.current) {
+            setOnlineUsers((msg.onlineUsers as OnlineUserPresence[]) || []);
+            setGuestConnectionsCount(Number(msg.guestConnections || 0));
+          }
+          return;
+        }
+
         if (type === 'rooms:list') {
           const list = (msg.rooms as Room[]) || [];
           for (const r of list) {
@@ -1012,11 +1038,20 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsLoggedIn(true);
     setActiveTab('admin');
 
-    const ovRes = await apiJson<{ overview: AdminOverview }>('/api/admin/overview', {
-      token: res.data.token
-    });
+    const [ovRes, onlineRes] = await Promise.all([
+      apiJson<{ overview: AdminOverview }>('/api/admin/overview', {
+        token: res.data.token
+      }),
+      apiJson<{ onlineUsers: OnlineUserPresence[]; guestConnections: number }>('/api/admin/online-users', {
+        token: res.data.token
+      })
+    ]);
     if (ovRes.ok) {
       setAdminOverview(ovRes.data.overview);
+    }
+    if (onlineRes.ok) {
+      setOnlineUsers(onlineRes.data.onlineUsers || []);
+      setGuestConnectionsCount(Number(onlineRes.data.guestConnections || 0));
     }
 
     return { ok: true };
@@ -1032,6 +1067,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminToken(null);
     setIsAdminUnlocked(false);
     setAdminOverview(null);
+    setOnlineUsers([]);
+    setGuestConnectionsCount(0);
     if (!authToken) {
       setIsLoggedIn(false);
       setCurrentUser(GUEST_USER);
@@ -1060,6 +1097,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsLoggedIn(false);
     setIsAdminUnlocked(false);
     setAdminOverview(null);
+    setOnlineUsers([]);
+    setGuestConnectionsCount(0);
     setCurrentUser(GUEST_USER);
     setTransactions([]);
     setMatchHistory([]);
@@ -1239,10 +1278,35 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: true };
   };
 
-  const addBotToRoom = () => {
-    if (!selectedRoom) return;
+  const addBotToRoom = (difficulty?: BotDifficulty, roomIdOverride?: string) => {
+    const targetRoomId = roomIdOverride || selectedRoom?.id;
+    if (!targetRoomId) return;
     soundManager.playCoin();
-    sendWs({ type: 'room:add_bot', roomId: selectedRoom.id });
+    sendWs({ type: 'room:add_bot', roomId: targetRoomId, difficulty });
+  };
+
+  const setPlayerBotMode = (targetUserId: string, mode: 'off' | BotDifficulty, roomIdOverride?: string) => {
+    const targetRoomId = roomIdOverride || selectedRoom?.id;
+    if (!targetRoomId || !isAdminUnlocked) return;
+    soundManager.playCoin();
+    sendWs({
+      type: 'room:set_player_bot_mode',
+      roomId: targetRoomId,
+      targetUserId,
+      mode
+    });
+  };
+
+  const setRoomBotMode = (mode: BotDifficulty, applyToAllPlayers = false, roomIdOverride?: string) => {
+    const targetRoomId = roomIdOverride || selectedRoom?.id;
+    if (!targetRoomId || !isAdminUnlocked) return;
+    soundManager.playCoin();
+    sendWs({
+      type: 'room:set_room_bot_mode',
+      roomId: targetRoomId,
+      mode,
+      applyToAllPlayers
+    });
   };
 
   const startMatch = () => {
@@ -1846,6 +1910,21 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: true };
   };
 
+  const adminSetUserBotDifficulty = async (
+    userId: string,
+    difficulty: BotDifficulty
+  ): Promise<ActionResult> => {
+    if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const res = await apiJson<{ user: User; overview: AdminOverview }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/bot-difficulty`,
+      { method: 'PATCH', token: adminToken, body: { difficulty } }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    return { ok: true };
+  };
+
   const updatePaymentSettings = async (newSettings: Partial<PaymentSettings>): Promise<ActionResult> => {
     if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
     const res = await apiJson<{ paymentSettings: PaymentSettings }>('/api/admin/payment-settings', {
@@ -1896,6 +1975,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         rankingList,
         refreshRanking,
         adminOverview,
+        onlineUsers,
+        guestConnectionsCount,
         refreshAdminOverview,
         exchangeRate,
         isMuted,
@@ -1913,6 +1994,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         selectBoardTheme,
         requestThemeUnlock,
         addBotToRoom,
+        setPlayerBotMode,
+        setRoomBotMode,
         startMatch,
         leaveCurrentRoom,
         restartMatch,
@@ -1932,6 +2015,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminGrantBonus,
         adminReplySupport,
         adminToggleUserSuspension,
+        adminSetUserBotDifficulty,
         isAdminUnlocked,
         unlockAdmin,
         lockAdmin,

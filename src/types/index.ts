@@ -56,6 +56,7 @@ export interface User {
   isIdentityVerified: boolean;
   isAgeVerified: boolean;
   isSuspended: boolean;
+  botDifficulty?: BotDifficulty;
   createdAt: string;
 }
 
@@ -72,6 +73,8 @@ export interface Piece {
   bubbleText?: string;
 }
 
+export type BotDifficulty = 'medium' | 'hard';
+
 export interface PlayerSlot {
   userId: string;
   name: string;
@@ -79,6 +82,8 @@ export interface PlayerSlot {
   color: PlayerColor;
   isReady: boolean;
   isBot: boolean;
+  botDifficulty?: BotDifficulty;
+  botAutoPlay?: boolean;
   isConnected: boolean;
   pieces: Piece[];
   category: PlayerCategory;
@@ -140,6 +145,7 @@ export interface Room {
   isPrivate: boolean;
   isDemo?: boolean;
   boardTheme?: BoardThemeId;
+  botDifficulty?: BotDifficulty;
   status: RoomStatus;
   players: PlayerSlot[];
   boardState: GameBoardState;
@@ -389,6 +395,7 @@ export interface AdminPlayerSummary {
   wins: number;
   losses: number;
   isSuspended: boolean;
+  botDifficulty?: BotDifficulty;
   createdAt: string;
 }
 
@@ -432,3 +439,17 @@ export interface PushSubscriptionRecord {
   createdAt: string;
 }
 
+export interface OnlineUserPresence {
+  userId: string;
+  name: string;
+  phone?: string;
+  avatar: string;
+  category: PlayerCategory;
+  isAdmin: boolean;
+  connectionsCount: number;
+  status: 'IN_ROOM' | 'LOBBY';
+  roomId: string | null;
+  roomName: string | null;
+  roomCode: string | null;
+  connectedAt: string;
+}

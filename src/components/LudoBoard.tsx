@@ -26,7 +26,8 @@ import {
   Users,
   Bot,
   Palette,
-  Volume2
+  Volume2,
+  Shield
 } from 'lucide-react';
 import { Dice3D, FACE_ORIENTATIONS } from './Dice3D';
 import { AvatarMonster, MonsterAuraKind } from './DiceMonsterAura';
@@ -261,6 +262,8 @@ export const LudoBoard: React.FC = () => {
     currentUser,
     selectBaseColor,
     addBotToRoom,
+    setPlayerBotMode,
+    setRoomBotMode,
     startMatch,
     restartMatch,
     rollDice,
@@ -269,7 +272,8 @@ export const LudoBoard: React.FC = () => {
     sendChatMessage,
     leaveCurrentRoom,
     invitePlayerToRoom,
-    platformConfig
+    platformConfig,
+    isAdminUnlocked
   } = useGame();
 
   const [chatInput, setChatInput] = useState('');
@@ -387,7 +391,8 @@ export const LudoBoard: React.FC = () => {
     Boolean(selectedRoom) &&
     selectedRoom?.status === 'PLAYING' &&
     Boolean(myColor) &&
-    selectedRoom?.boardState.currentTurnColor === myColor;
+    selectedRoom?.boardState.currentTurnColor === myColor &&
+    !myPlayer?.botAutoPlay;
 
   // Keep latest server boardState synced into ref for the 60fps RAF loop
   useEffect(() => {
@@ -1131,6 +1136,124 @@ export const LudoBoard: React.FC = () => {
         </div>
       </div>
 
+      {/* Exclusive Admin-only Bot Difficulty Bar (always visible above board on mobile & desktop; hidden from players) */}
+      {isAdminUnlocked && (
+        <div className="mb-4 p-3 sm:p-4 rounded-xl bg-gradient-to-r from-amber-950/40 via-neutral-900 to-red-950/30 border border-amber-500/50 space-y-3 shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="text-xs font-black uppercase tracking-wider text-amber-300">
+                Administrador · Modo Bot por Jogador
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {players.length < selectedRoom.maxPlayers && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => addBotToRoom('medium')}
+                    className="px-2.5 py-1 rounded-lg bg-blue-600/25 hover:bg-blue-600/40 border border-blue-400/60 text-blue-200 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    + Bot Médio
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addBotToRoom('hard')}
+                    className="px-2.5 py-1 rounded-lg bg-red-600/25 hover:bg-red-600/40 border border-red-400/60 text-red-200 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                  >
+                    <Flame className="w-3.5 h-3.5" />
+                    + Bot Difícil
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setRoomBotMode('medium', true)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-black border transition-colors ${
+                  (selectedRoom.botDifficulty || 'medium') === 'medium'
+                    ? 'bg-blue-600/35 border-blue-400 text-blue-100'
+                    : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:text-white'
+                }`}
+              >
+                Todos: Médio
+              </button>
+              <button
+                type="button"
+                onClick={() => setRoomBotMode('hard', true)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-black border transition-colors ${
+                  selectedRoom.botDifficulty === 'hard'
+                    ? 'bg-red-600/40 border-red-400 text-red-100'
+                    : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:text-white'
+                }`}
+              >
+                Todos: Difícil
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            {players.map((p) => {
+              const pDiff = p.botDifficulty || selectedRoom.botDifficulty || 'medium';
+              const pBotActive = p.isBot || Boolean(p.botAutoPlay);
+              return (
+                <div
+                  key={`top_admin_${p.userId}`}
+                  className="p-2 rounded-lg bg-neutral-950/90 border border-neutral-800 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: COLOR_HEX[p.color].bg }}
+                    />
+                    <span className="text-xs font-bold text-white truncate">
+                      {p.name}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {!p.isBot && (
+                      <button
+                        type="button"
+                        onClick={() => setPlayerBotMode(p.userId, 'off')}
+                        className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                          !p.botAutoPlay
+                            ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                            : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        Manual
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPlayerBotMode(p.userId, 'medium')}
+                      className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                        pBotActive && pDiff === 'medium'
+                          ? 'bg-blue-600/40 border-blue-400 text-blue-100'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      Médio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPlayerBotMode(p.userId, 'hard')}
+                      className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                        pBotActive && pDiff === 'hard'
+                          ? 'bg-red-600/40 border-red-400 text-red-100'
+                          : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      Difícil
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Main Grid: Ludo Board + Player Panels + Chat */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-6 items-start">
         {/* Left Column: Player Cards */}
@@ -1139,10 +1262,50 @@ export const LudoBoard: React.FC = () => {
             Jogadores na Mesa ({players.length}/{selectedRoom.maxPlayers})
           </div>
 
+          {isAdminUnlocked && (
+            <div className="p-2.5 rounded-xl bg-amber-950/25 border border-amber-500/40 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-amber-400" />
+                  Admin · Modo Bot na Sala
+                </span>
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-neutral-900 text-neutral-300 border border-neutral-700">
+                  {(selectedRoom.botDifficulty || 'medium') === 'hard' ? 'Difícil' : 'Médio'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setRoomBotMode('medium', true)}
+                  className={`py-1.5 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-all ${
+                    (selectedRoom.botDifficulty || 'medium') === 'medium'
+                      ? 'bg-blue-600/30 border-blue-400 text-blue-200'
+                      : 'bg-neutral-900/90 border-neutral-700 text-neutral-300 hover:bg-neutral-800'
+                  }`}
+                >
+                  Todos: Médio
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRoomBotMode('hard', true)}
+                  className={`py-1.5 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-all ${
+                    selectedRoom.botDifficulty === 'hard'
+                      ? 'bg-red-600/35 border-red-400 text-red-200'
+                      : 'bg-neutral-900/90 border-neutral-700 text-neutral-300 hover:bg-neutral-800'
+                  }`}
+                >
+                  Todos: Difícil
+                </button>
+              </div>
+            </div>
+          )}
+
           {players.map((p) => {
             const isTurn = boardState.currentTurnColor === p.color;
             const piecesAtGoal = p.pieces.filter(pc => pc.position === 200).length;
             const activeMonster = playerMonsters[p.color];
+            const playerDiff = p.botDifficulty || selectedRoom.botDifficulty || 'medium';
+            const isAutoBotActive = p.isBot || Boolean(p.botAutoPlay);
 
             return (
               <div
@@ -1191,13 +1354,29 @@ export const LudoBoard: React.FC = () => {
                       <span
                         className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
                           p.isBot
-                            ? 'bg-blue-950 text-blue-300 border border-blue-700/60'
+                            ? isAdminUnlocked && playerDiff === 'hard'
+                              ? 'bg-red-950 text-red-300 border border-red-600/70'
+                              : 'bg-blue-950 text-blue-300 border border-blue-700/60'
+                            : p.botAutoPlay
+                            ? isAdminUnlocked && playerDiff === 'hard'
+                              ? 'bg-red-950/90 text-red-300 border border-red-600/70'
+                              : 'bg-blue-950/90 text-blue-300 border border-blue-600/70'
                             : p.isConnected
                             ? 'bg-emerald-950 text-emerald-400 border border-emerald-800/60'
                             : 'bg-neutral-800 text-neutral-400'
                         }`}
                       >
-                        {p.isBot ? '🤖 BOT IA' : p.isConnected ? '● Online' : 'Reconectar'}
+                        {p.isBot
+                          ? isAdminUnlocked
+                            ? `🤖 BOT · ${playerDiff === 'hard' ? 'DIFÍCIL' : 'MÉDIO'}`
+                            : '🤖 BOT (IA)'
+                          : p.botAutoPlay
+                          ? isAdminUnlocked
+                            ? `🤖 AUTO · ${playerDiff === 'hard' ? 'DIFÍCIL' : 'MÉDIO'}`
+                            : '🤖 AUTO-BOT'
+                          : p.isConnected
+                          ? '● Online'
+                          : 'Reconectar'}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 text-xs text-neutral-400 mt-0.5">
@@ -1228,6 +1407,58 @@ export const LudoBoard: React.FC = () => {
                     </div>
                   ))}
                 </div>
+
+                {/* Admin-only per-player Bot Mode toggle (Medium / Hard / Manual) */}
+                {isAdminUnlocked && (
+                  <div className="mt-2 pt-2 border-t border-neutral-800/80">
+                    <div className="text-[10px] font-bold text-amber-300/90 uppercase tracking-wider mb-1.5 flex items-center justify-between">
+                      <span className="flex items-center gap-1">
+                        <Bot className="w-3 h-3 text-amber-400" />
+                        Bot p/ {p.name.split(' ')[0]}
+                      </span>
+                      <span className="text-[9px] text-neutral-400 font-semibold">
+                        {isAutoBotActive ? (playerDiff === 'hard' ? 'Difícil' : 'Médio') : 'Manual'}
+                      </span>
+                    </div>
+                    <div className={`grid gap-1 ${p.isBot ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                      {!p.isBot && (
+                        <button
+                          type="button"
+                          onClick={() => setPlayerBotMode(p.userId, 'off')}
+                          className={`py-1 px-1.5 rounded-lg text-[10px] font-bold border transition-all ${
+                            !p.botAutoPlay
+                              ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
+                              : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                          }`}
+                        >
+                          Manual
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPlayerBotMode(p.userId, 'medium')}
+                        className={`py-1 px-1.5 rounded-lg text-[10px] font-bold border transition-all ${
+                          isAutoBotActive && playerDiff === 'medium'
+                            ? 'bg-blue-600/35 border-blue-400 text-blue-200'
+                            : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        Médio
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPlayerBotMode(p.userId, 'hard')}
+                        className={`py-1 px-1.5 rounded-lg text-[10px] font-bold border transition-all ${
+                          isAutoBotActive && playerDiff === 'hard'
+                            ? 'bg-red-600/35 border-red-400 text-red-200'
+                            : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        Difícil
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {isTurn && !p.resigned && (
                   <div className="mt-2 text-[11px] font-semibold text-yellow-400 flex items-center gap-1">
@@ -1576,15 +1807,36 @@ export const LudoBoard: React.FC = () => {
                       </button>
                     )}
 
-                    {isHost && players.length < selectedRoom.maxPlayers && (
-                      <button
-                        type="button"
-                        onClick={addBotToRoom}
-                        className="w-full py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/60 text-blue-300 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-colors"
-                      >
-                        <Bot className="w-4 h-4" />
-                        Adicionar Bot (IA) para Jogar Agora
-                      </button>
+                    {(isHost || isAdminUnlocked) && players.length < selectedRoom.maxPlayers && (
+                      isAdminUnlocked ? (
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => addBotToRoom('medium')}
+                            className="py-2.5 px-2 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/70 text-blue-200 font-bold text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <Bot className="w-4 h-4" />
+                            + Bot Médio
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => addBotToRoom('hard')}
+                            className="py-2.5 px-2 rounded-xl bg-red-600/25 hover:bg-red-600/35 border border-red-500/70 text-red-200 font-bold text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <Flame className="w-4 h-4" />
+                            + Bot Difícil
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => addBotToRoom()}
+                          className="w-full py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/60 text-blue-300 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Bot className="w-4 h-4" />
+                          Adicionar Bot (IA) para Jogar Agora
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
@@ -1663,6 +1915,10 @@ export const LudoBoard: React.FC = () => {
                         Clique no dado para rolar ou arraste e lance no tabuleiro!
                       </span>
                     )
+                  ) : myPlayer?.botAutoPlay && boardState.currentTurnColor === myColor ? (
+                    <span className="text-amber-400">
+                      🤖 Bot ({myPlayer.botDifficulty === 'hard' ? 'Difícil' : 'Médio'}) a jogar automaticamente por si...
+                    </span>
                   ) : (
                     <span className="text-neutral-400">
                       Aguarde a jogada de {COLOR_NAMES[boardState.currentTurnColor]}...

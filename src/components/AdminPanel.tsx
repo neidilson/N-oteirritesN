@@ -27,7 +27,9 @@ import {
   RefreshCw,
   Trophy,
   Gift,
-  Plane
+  Plane,
+  Bot,
+  Flame
 } from 'lucide-react';
 import {
   Transaction,
@@ -36,6 +38,7 @@ import {
   Currency,
   PalancaJetConfig
 } from '../types';
+import { COLOR_HEX } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
 
@@ -45,6 +48,8 @@ export const AdminPanel: React.FC = () => {
     transactions,
     supportTickets,
     adminOverview,
+    onlineUsers,
+    guestConnectionsCount,
     refreshAdminOverview,
     adminApproveDeposit,
     adminRejectDeposit,
@@ -53,7 +58,11 @@ export const AdminPanel: React.FC = () => {
     adminGrantBonus,
     adminReplySupport,
     adminToggleUserSuspension,
+    adminSetUserBotDifficulty,
     joinRoom,
+    addBotToRoom,
+    setPlayerBotMode,
+    setRoomBotMode,
     isAdminUnlocked,
     unlockAdmin,
     lockAdmin,
@@ -67,6 +76,7 @@ export const AdminPanel: React.FC = () => {
 
   const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'bonus' | 'treasury' | 'rooms' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
   const [searchTerm, setSearchTerm] = useState('');
+  const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [adminReplyText, setAdminReplyText] = useState('');
   const [activeTicketId, setActiveTicketId] = useState<string>(supportTickets[0]?.id || '');
   const [selectedProofTx, setSelectedProofTx] = useState<Transaction | null>(null);
@@ -241,16 +251,26 @@ export const AdminPanel: React.FC = () => {
     };
   }, [allTransactions, allPlayers]);
 
+  const onlinePresenceByUserId = useMemo(() => {
+    const map = new Map<string, (typeof onlineUsers)[number]>();
+    for (const u of onlineUsers) {
+      map.set(u.userId, u);
+    }
+    return map;
+  }, [onlineUsers]);
+
   const filteredPlayers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return allPlayers;
-    return allPlayers.filter(
-      p =>
+    return allPlayers.filter(p => {
+      if (onlineOnlyFilter && !onlinePresenceByUserId.has(p.id)) return false;
+      if (!q) return true;
+      return (
         p.name.toLowerCase().includes(q) ||
         p.phone.toLowerCase().includes(q) ||
         p.email.toLowerCase().includes(q)
-    );
-  }, [allPlayers, searchTerm]);
+      );
+    });
+  }, [allPlayers, searchTerm, onlineOnlyFilter, onlinePresenceByUserId]);
 
   const [inlinePin, setInlinePin] = useState('');
   const [inlineError, setInlineError] = useState(false);
@@ -412,6 +432,19 @@ export const AdminPanel: React.FC = () => {
 
         <div className="flex items-center gap-2.5 flex-wrap">
           <button
+            type="button"
+            onClick={() => setAdminTab('kpis')}
+            className="px-3 py-2 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-500/50 text-emerald-200 text-xs font-bold flex items-center gap-2 transition-colors"
+            title="Ver utilizadores online em tempo real"
+          >
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span>{onlineUsers.length} Online</span>
+            {guestConnectionsCount > 0 && (
+              <span className="text-[10px] text-emerald-300/80">+{guestConnectionsCount} visit.</span>
+            )}
+          </button>
+
+          <button
             onClick={handleManualRefresh}
             disabled={isRefreshingOverview}
             className="px-3.5 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 hover:text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow disabled:opacity-60"
@@ -458,7 +491,7 @@ export const AdminPanel: React.FC = () => {
           { id: 'finances', label: `C. Validações (${pendingDeposits.length + pendingWithdrawals.length})`, icon: DollarSign },
           { id: 'bonus', label: `🎁 Conceder Bónus (${grantedBonuses.length})`, icon: Gift },
           { id: 'treasury', label: 'D. Tesouraria (Banca N)', icon: FileText },
-          { id: 'rooms', label: `E. Mesas & Histórico (${rooms.length})`, icon: Swords },
+          { id: 'rooms', label: `E. Mesas & Bots (${rooms.length})`, icon: Swords },
           { id: 'support', label: `F. Mensagens Suporte (${allTickets.length})`, icon: MessageSquare },
           { id: 'payments', label: 'G. Formas de Pagamento (IBAN/MCX)', icon: CreditCard },
           { id: 'rules', label: 'H. Taxas & Tabuleiros', icon: Percent },
@@ -564,6 +597,152 @@ export const AdminPanel: React.FC = () => {
               </span>
             </div>
           </div>
+
+          {/* LIVE ONLINE USERS MONITOR (REAL-TIME) */}
+          <div className="rounded-2xl p-6 bg-neutral-900 border border-emerald-500/40 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-neutral-800 pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <h3 className="text-base font-black text-white">
+                    Quem Está Online Agora em Tempo Real ({onlineUsers.length})
+                  </h3>
+                </div>
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Atualização instantânea via WebSocket sempre que um utilizador entra, sai ou muda de sala.
+                  {guestConnectionsCount > 0
+                    ? ` · ${guestConnectionsCount} ligação(ões) no ecrã inicial sem login.`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOnlineOnlyFilter(true);
+                  setAdminTab('players');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs font-bold text-emerald-300 border border-emerald-700/40 shrink-0"
+              >
+                Filtrar na Gestão de Jogadores →
+              </button>
+            </div>
+
+            {onlineUsers.length === 0 ? (
+              <p className="text-xs text-neutral-500 py-4 text-center">
+                Nenhum utilizador autenticado ligado neste momento.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {onlineUsers.map((ou) => {
+                  const playerSummary = allPlayers.find((ap) => ap.id === ou.userId);
+                  const currentDiff = playerSummary?.botDifficulty === 'hard' ? 'hard' : 'medium';
+                  const isBusy = busyActionId === `botdiff_${ou.userId}`;
+                  return (
+                    <div
+                      key={ou.userId}
+                      className="p-3.5 rounded-xl bg-neutral-950 border border-neutral-800 flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="relative shrink-0">
+                            <img
+                              src={ou.avatar}
+                              alt={ou.name}
+                              referrerPolicy="no-referrer"
+                              className="w-9 h-9 rounded-full object-cover border border-emerald-500/70"
+                            />
+                            <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-neutral-950" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-white truncate">{ou.name}</span>
+                              {ou.isAdmin && (
+                                <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-red-600/30 text-red-300 border border-red-500/50">
+                                  ADMIN
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] font-mono text-neutral-400 block truncate">
+                              {ou.phone || ou.category}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="text-[10px] text-neutral-500 font-mono shrink-0">
+                          {new Date(ou.connectedAt).toLocaleTimeString('pt-AO', {
+                            hour: '2-digit',
+                            minute: '2-digit'
+                          })}
+                          {ou.connectionsCount > 1 ? ` · ${ou.connectionsCount}x` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-800/80">
+                        {ou.status === 'IN_ROOM' && ou.roomId ? (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 truncate">
+                              Mesa: {ou.roomCode || ou.roomName}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => joinRoom(ou.roomId!)}
+                              className="text-[10px] font-bold text-white bg-neutral-800 hover:bg-neutral-700 px-2 py-0.5 rounded"
+                            >
+                              Entrar
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-800/60">
+                            ● No Lobby / App
+                          </span>
+                        )}
+
+                        {playerSummary && (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={async () => {
+                                setAdminActionError(null);
+                                setBusyActionId(`botdiff_${ou.userId}`);
+                                const res = await adminSetUserBotDifficulty(ou.userId, 'medium');
+                                setBusyActionId(null);
+                                if (!res.ok) setAdminActionError(res.error || 'Erro ao definir Bot Médio.');
+                              }}
+                              className={`px-2 py-0.5 rounded text-[9px] font-black border ${
+                                currentDiff === 'medium'
+                                  ? 'bg-blue-600/40 border-blue-400 text-blue-100'
+                                  : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                              }`}
+                            >
+                              Médio
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={async () => {
+                                setAdminActionError(null);
+                                setBusyActionId(`botdiff_${ou.userId}`);
+                                const res = await adminSetUserBotDifficulty(ou.userId, 'hard');
+                                setBusyActionId(null);
+                                if (!res.ok) setAdminActionError(res.error || 'Erro ao definir Bot Difícil.');
+                              }}
+                              className={`px-2 py-0.5 rounded text-[9px] font-black border ${
+                                currentDiff === 'hard'
+                                  ? 'bg-red-600/45 border-red-400 text-red-100'
+                                  : 'bg-neutral-900 border-neutral-700 text-neutral-400 hover:text-white'
+                              }`}
+                            >
+                              Difícil
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -571,16 +750,35 @@ export const AdminPanel: React.FC = () => {
       {adminTab === 'players' && (
         <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <h3 className="text-base font-bold text-white">Base de Jogadores Cadastrados ({allPlayers.length})</h3>
-            <div className="relative w-full sm:w-64">
-              <Search className="w-4 h-4 text-neutral-500 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Pesquisar por nome, telefone..."
-                className="w-full bg-neutral-950 border border-neutral-700 rounded-xl pl-9 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-red-500"
-              />
+            <div>
+              <h3 className="text-base font-bold text-white">Base de Jogadores Cadastrados ({allPlayers.length})</h3>
+              <p className="text-xs text-neutral-400 mt-0.5">
+                Exclusivo Administrador: defina o Bot (Médio / Difícil) para cada utilizador mesmo antes de iniciar sessão ou começar uma partida.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setOnlineOnlyFilter((v) => !v)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                  onlineOnlyFilter
+                    ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                    : 'bg-neutral-950 border-neutral-700 text-neutral-300 hover:text-white'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${onlineUsers.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-500'}`} />
+                <span>Só Online ({onlineUsers.length})</span>
+              </button>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-4 h-4 text-neutral-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Pesquisar por nome, telefone..."
+                  className="w-full bg-neutral-950 border border-neutral-700 rounded-xl pl-9 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-red-500"
+                />
+              </div>
             </div>
           </div>
 
@@ -589,11 +787,13 @@ export const AdminPanel: React.FC = () => {
               <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase tracking-wider text-[10px]">
                 <tr>
                   <th className="p-3">Jogador</th>
+                  <th className="p-3">Online</th>
                   <th className="p-3">Telefone (+244)</th>
                   <th className="p-3">Categoria</th>
                   <th className="p-3">Saldo KZ</th>
                   <th className="p-3">Saldo USDT</th>
                   <th className="p-3">Partidas / Vitórias</th>
+                  <th className="p-3">Bot (Exclusivo Admin)</th>
                   <th className="p-3">Estado</th>
                   <th className="p-3">Ação</th>
                 </tr>
@@ -601,66 +801,130 @@ export const AdminPanel: React.FC = () => {
               <tbody className="divide-y divide-neutral-800/80">
                 {filteredPlayers.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="p-6 text-center text-neutral-500">
+                    <td colSpan={10} className="p-6 text-center text-neutral-500">
                       Nenhum jogador encontrado.
                     </td>
                   </tr>
                 ) : (
-                  filteredPlayers.map((player) => (
-                    <tr key={player.id} className="hover:bg-neutral-800/40">
-                      <td className="p-3">
-                        <div>
-                          <span className="font-bold text-white block">{player.name}</span>
-                          <span className="text-[10px] text-neutral-400">{player.email || 'Sem e-mail'}</span>
-                        </div>
-                      </td>
-                      <td className="p-3 font-mono text-neutral-300">{player.phone}</td>
-                      <td className="p-3 font-semibold text-yellow-400">{player.category}</td>
-                      <td className="p-3 tabular-nums font-bold text-white">
-                        <span>{player.kzBalance.toLocaleString('pt-AO')} Kz</span>
-                      </td>
-                      <td className="p-3 tabular-nums font-bold text-emerald-400">{player.usdtBalance} USDT</td>
-                      <td className="p-3 text-neutral-300">{player.matchesPlayed} / {player.wins}</td>
-                      <td className="p-3">
-                        {player.isSuspended ? (
-                          <span className="text-red-400 font-bold bg-red-950/80 px-2 py-0.5 rounded text-[10px]">
-                            Suspenso
-                          </span>
-                        ) : (
-                          <span className="text-emerald-400 font-bold bg-emerald-950/60 px-2 py-0.5 rounded text-[10px]">
-                            Ativo
-                          </span>
-                        )}
-                      </td>
-                      <td className="p-3">
-                        <button
-                          disabled={busyActionId === `suspend_${player.id}`}
-                          onClick={async () => {
-                            setAdminActionError(null);
-                            setBusyActionId(`suspend_${player.id}`);
-                            const res = await adminToggleUserSuspension(player.id);
-                            setBusyActionId(null);
-                            if (!res.ok) setAdminActionError(res.error || 'Erro ao atualizar estado do jogador.');
-                          }}
-                          className={`px-3 py-1 rounded text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 ${
-                            player.isSuspended
-                              ? 'bg-emerald-700 text-white hover:bg-emerald-600'
-                              : 'bg-red-700 text-white hover:bg-red-600'
-                          }`}
-                        >
-                          {player.isSuspended ? (
-                            <>
-                              <Unlock className="w-3 h-3" /> Reativar
-                            </>
+                  filteredPlayers.map((player) => {
+                    const userBotDiff = player.botDifficulty === 'hard' ? 'hard' : 'medium';
+                    const isBotBusy = busyActionId === `botdiff_${player.id}`;
+                    const livePresence = onlinePresenceByUserId.get(player.id);
+                    return (
+                      <tr key={player.id} className="hover:bg-neutral-800/40">
+                        <td className="p-3">
+                          <div>
+                            <span className="font-bold text-white block">{player.name}</span>
+                            <span className="text-[10px] text-neutral-400">{player.email || 'Sem e-mail'}</span>
+                          </div>
+                        </td>
+                        <td className="p-3">
+                          {livePresence ? (
+                            <div className="flex flex-col gap-0.5">
+                              <span className="inline-flex items-center gap-1.5 text-[10px] font-bold text-emerald-300 bg-emerald-950/70 border border-emerald-600/50 px-2 py-0.5 rounded w-fit">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                Online
+                              </span>
+                              {livePresence.roomCode && (
+                                <span className="text-[9px] font-mono text-yellow-400">
+                                  Mesa {livePresence.roomCode}
+                                </span>
+                              )}
+                            </div>
                           ) : (
-                            <>
-                              <Lock className="w-3 h-3" /> Suspender
-                            </>
+                            <span className="text-[10px] font-semibold text-neutral-500 bg-neutral-950 border border-neutral-800 px-2 py-0.5 rounded">
+                              Offline
+                            </span>
                           )}
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td className="p-3 font-mono text-neutral-300">{player.phone}</td>
+                        <td className="p-3 font-semibold text-yellow-400">{player.category}</td>
+                        <td className="p-3 tabular-nums font-bold text-white">
+                          <span>{player.kzBalance.toLocaleString('pt-AO')} Kz</span>
+                        </td>
+                        <td className="p-3 tabular-nums font-bold text-emerald-400">{player.usdtBalance} USDT</td>
+                        <td className="p-3 text-neutral-300">{player.matchesPlayed} / {player.wins}</td>
+                        <td className="p-3">
+                          <div className="inline-flex items-center gap-1 bg-neutral-950 p-1 rounded-lg border border-neutral-800">
+                            <button
+                              type="button"
+                              disabled={isBotBusy}
+                              onClick={async () => {
+                                setAdminActionError(null);
+                                setBusyActionId(`botdiff_${player.id}`);
+                                const res = await adminSetUserBotDifficulty(player.id, 'medium');
+                                setBusyActionId(null);
+                                if (!res.ok) setAdminActionError(res.error || 'Erro ao definir Bot Médio.');
+                              }}
+                              className={`px-2.5 py-1 rounded text-[10px] font-black transition-all disabled:opacity-50 ${
+                                userBotDiff === 'medium'
+                                  ? 'bg-blue-600/40 border border-blue-400 text-blue-100'
+                                  : 'text-neutral-400 hover:text-white border border-transparent'
+                              }`}
+                            >
+                              Médio
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBotBusy}
+                              onClick={async () => {
+                                setAdminActionError(null);
+                                setBusyActionId(`botdiff_${player.id}`);
+                                const res = await adminSetUserBotDifficulty(player.id, 'hard');
+                                setBusyActionId(null);
+                                if (!res.ok) setAdminActionError(res.error || 'Erro ao definir Bot Difícil.');
+                              }}
+                              className={`px-2.5 py-1 rounded text-[10px] font-black transition-all disabled:opacity-50 ${
+                                userBotDiff === 'hard'
+                                  ? 'bg-red-600/45 border border-red-400 text-red-100'
+                                  : 'text-neutral-400 hover:text-white border border-transparent'
+                              }`}
+                            >
+                              Difícil
+                            </button>
+                          </div>
+                        </td>
+                        <td className="p-3">
+                          {player.isSuspended ? (
+                            <span className="text-red-400 font-bold bg-red-950/80 px-2 py-0.5 rounded text-[10px]">
+                              Suspenso
+                            </span>
+                          ) : (
+                            <span className="text-emerald-400 font-bold bg-emerald-950/60 px-2 py-0.5 rounded text-[10px]">
+                              Ativo
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3">
+                          <button
+                            disabled={busyActionId === `suspend_${player.id}`}
+                            onClick={async () => {
+                              setAdminActionError(null);
+                              setBusyActionId(`suspend_${player.id}`);
+                              const res = await adminToggleUserSuspension(player.id);
+                              setBusyActionId(null);
+                              if (!res.ok) setAdminActionError(res.error || 'Erro ao atualizar estado do jogador.');
+                            }}
+                            className={`px-3 py-1 rounded text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 ${
+                              player.isSuspended
+                                ? 'bg-emerald-700 text-white hover:bg-emerald-600'
+                                : 'bg-red-700 text-white hover:bg-red-600'
+                            }`}
+                          >
+                            {player.isSuspended ? (
+                              <>
+                                <Unlock className="w-3 h-3" /> Reativar
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3 h-3" /> Suspender
+                              </>
+                            )}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1116,45 +1380,175 @@ export const AdminPanel: React.FC = () => {
         </div>
       )}
 
-      {/* E. CONTROLO DE PARTIDAS & HISTÓRICO */}
+      {/* E. CONTROLO DE PARTIDAS, BOTS & HISTÓRICO */}
       {adminTab === 'rooms' && (
         <div className="space-y-6">
           <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
-            <h3 className="text-base font-bold text-white">Monitorização de Salas em Andamento ({rooms.length})</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Bot className="w-4 h-4 text-amber-400" />
+                  Controlo de Salas & Modo Bot por Jogador ({rooms.length})
+                </h3>
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Ative ou altere o modo Bot (Médio / Difícil) individualmente para cada jogador em qualquer mesa ativa.
+                </p>
+              </div>
+            </div>
 
             {rooms.length === 0 ? (
               <p className="text-xs text-neutral-500 py-4 text-center">Nenhuma sala ativa neste momento.</p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {rooms.map((room) => (
-                  <div key={room.id} className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 flex items-center justify-between">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-white">{room.name}</span>
-                        <span className="text-[10px] font-mono text-yellow-400 bg-neutral-800 px-1.5 py-0.5 rounded">
-                          {room.code}
-                        </span>
-                        {room.isDemo && (
-                          <span className="text-[10px] font-bold bg-sky-950 text-sky-300 px-1.5 py-0.5 rounded">
-                            DEMO
+                  <div key={room.id} className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-white">{room.name}</span>
+                          <span className="text-[10px] font-mono text-yellow-400 bg-neutral-800 px-1.5 py-0.5 rounded">
+                            {room.code}
                           </span>
-                        )}
+                          <span className="text-[10px] font-bold bg-neutral-800 text-neutral-300 px-1.5 py-0.5 rounded">
+                            {room.status}
+                          </span>
+                          {room.isDemo && (
+                            <span className="text-[10px] font-bold bg-sky-950 text-sky-300 px-1.5 py-0.5 rounded">
+                              DEMO
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-neutral-400 mt-1">
+                          <span>{room.players.length}/{room.maxPlayers} Jogadores</span>
+                          <span> · </span>
+                          <span className="text-emerald-400">{room.prizePool.toLocaleString('pt-AO')} {room.currency}</span>
+                          <span> · </span>
+                          <span className="text-yellow-400">Vez: {room.boardState.currentTurnColor}</span>
+                        </div>
                       </div>
-                      <div className="text-xs text-neutral-400 mt-1">
-                        <span>{room.players.length}/{room.maxPlayers} Jogadores</span>
-                        <span> · </span>
-                        <span className="text-emerald-400">{room.prizePool.toLocaleString('pt-AO')} {room.currency}</span>
-                        <span> · </span>
-                        <span className="text-yellow-400">Vez de: {room.boardState.currentTurnColor}</span>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => joinRoom(room.id)}
+                          className="px-3 py-1.5 bg-neutral-800 text-white rounded-lg text-xs font-bold hover:bg-neutral-700"
+                        >
+                          Entrar na Sala
+                        </button>
                       </div>
                     </div>
 
-                    <button
-                      onClick={() => joinRoom(room.id)}
-                      className="px-3 py-1.5 bg-neutral-800 text-white rounded-lg text-xs font-bold hover:bg-neutral-700"
-                    >
-                      Inspecionar Mesa
-                    </button>
+                    {/* Room-level Admin Bot buttons */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-neutral-800/80">
+                      <button
+                        type="button"
+                        onClick={() => setRoomBotMode('medium', true, room.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition-colors ${
+                          (room.botDifficulty || 'medium') === 'medium'
+                            ? 'bg-blue-600/35 border-blue-400 text-blue-100'
+                            : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        Todos: Médio
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRoomBotMode('hard', true, room.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition-colors ${
+                          room.botDifficulty === 'hard'
+                            ? 'bg-red-600/40 border-red-400 text-red-100'
+                            : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        Todos: Difícil
+                      </button>
+                      {room.players.length < room.maxPlayers && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => addBotToRoom('medium', room.id)}
+                            className="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/60 text-blue-200 text-[10px] font-bold flex items-center gap-1"
+                          >
+                            <Bot className="w-3 h-3" />
+                            + Bot Médio
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => addBotToRoom('hard', room.id)}
+                            className="px-2.5 py-1 rounded-lg bg-red-600/20 hover:bg-red-600/35 border border-red-500/60 text-red-200 text-[10px] font-bold flex items-center gap-1"
+                          >
+                            <Flame className="w-3 h-3" />
+                            + Bot Difícil
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Per-player Bot Mode controls */}
+                    {room.players.length === 0 ? (
+                      <p className="text-[11px] text-neutral-500 italic">Sala vazia — aguarda jogadores entrarem.</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {room.players.map((p) => {
+                          const pDiff = p.botDifficulty || room.botDifficulty || 'medium';
+                          const pBotActive = p.isBot || Boolean(p.botAutoPlay);
+                          return (
+                            <div
+                              key={p.userId}
+                              className="p-2 rounded-lg bg-neutral-900/90 border border-neutral-800 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: COLOR_HEX[p.color].bg }}
+                                />
+                                <span className="text-xs font-bold text-white truncate">{p.name}</span>
+                                <span className="text-[10px] text-neutral-400">
+                                  {p.isBot ? '· Bot IA' : p.botAutoPlay ? '· Auto-Bot' : '· Humano'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {!p.isBot && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPlayerBotMode(p.userId, 'off', room.id)}
+                                    className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                                      !p.botAutoPlay
+                                        ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                                        : 'bg-neutral-950 border-neutral-700 text-neutral-400 hover:text-white'
+                                    }`}
+                                  >
+                                    Manual
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setPlayerBotMode(p.userId, 'medium', room.id)}
+                                  className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                                    pBotActive && pDiff === 'medium'
+                                      ? 'bg-blue-600/40 border-blue-400 text-blue-100'
+                                      : 'bg-neutral-950 border-neutral-700 text-neutral-400 hover:text-white'
+                                  }`}
+                                >
+                                  Médio
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPlayerBotMode(p.userId, 'hard', room.id)}
+                                  className={`px-2 py-1 rounded text-[10px] font-bold border transition-all ${
+                                    pBotActive && pDiff === 'hard'
+                                      ? 'bg-red-600/40 border-red-400 text-red-100'
+                                      : 'bg-neutral-950 border-neutral-700 text-neutral-400 hover:text-white'
+                                  }`}
+                                >
+                                  Difícil
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
