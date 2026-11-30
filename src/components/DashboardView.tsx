@@ -18,6 +18,7 @@ import {
   Plane
 } from 'lucide-react';
 import { EditProfileModal } from './EditProfileModal';
+import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
 
 export const DashboardView: React.FC = () => {
   const {
@@ -69,12 +70,14 @@ export const DashboardView: React.FC = () => {
               className="relative cursor-pointer group"
               title="Clique para editar o seu boneco de jogo"
             >
-              <img
-                src={currentUser.avatar}
-                alt={currentUser.name}
-                referrerPolicy="no-referrer"
-                className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl object-cover border-2 border-yellow-500/60 group-hover:border-yellow-400 shadow-xl transition-all"
-              />
+              <div className="w-28 h-36 sm:w-32 sm:h-44 rounded-2xl overflow-hidden border-2 border-yellow-500/60 group-hover:border-yellow-400 bg-neutral-950 shadow-xl transition-all">
+                <img
+                  src={resolvePlayerAvatar(currentUser.avatar, currentUser.name)}
+                  alt={currentUser.name}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain object-bottom scale-105"
+                />
+              </div>
               <div className="absolute -bottom-2 -right-2 px-2 py-0.5 rounded-md bg-neutral-900 border border-yellow-500 text-[10px] font-extrabold text-yellow-400 uppercase tracking-wider shadow flex items-center gap-1">
                 <span>{currentUser.category}</span>
                 <span className="text-red-500">✎</span>

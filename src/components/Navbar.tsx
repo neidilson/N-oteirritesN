@@ -4,6 +4,7 @@ import { Volume2, VolumeX, Shield, Wallet, Trophy, Swords, Home, HelpCircle, Loc
 import { AdminPinModal } from './AdminPinModal';
 import { EditProfileModal } from './EditProfileModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
 
 export const Navbar: React.FC = () => {
   const {
@@ -227,10 +228,11 @@ export const Navbar: React.FC = () => {
             >
               <div className="relative">
                 <img
-                  src={currentUser.avatar}
+                  src={resolvePlayerAvatar(currentUser.avatar, currentUser.name)}
                   alt={currentUser.name}
                   referrerPolicy="no-referrer"
-                  className="w-7 h-7 rounded-full object-cover border border-yellow-500/50 group-hover:border-yellow-400"
+                  style={{ filter: getAvatarFilter(currentUser.avatar) }}
+                  className="w-9 h-12 rounded-lg object-contain object-bottom bg-neutral-950 border border-yellow-500/50 group-hover:border-yellow-400 transition-all"
                 />
                 <span className="absolute -bottom-1 -right-1 w-3 h-3 bg-red-600 rounded-full border border-black flex items-center justify-center text-[7px] text-white">
                   ✎

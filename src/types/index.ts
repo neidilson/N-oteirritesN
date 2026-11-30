@@ -89,6 +89,7 @@ export interface PlayerSlot {
   category: PlayerCategory;
   rank?: number;
   resigned?: boolean;
+  adminControlled?: boolean;
 }
 
 export interface SurrenderOffer {

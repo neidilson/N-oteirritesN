@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useGame } from '../context/GameContext';
 import { Trophy, Award, Crown, Medal, Flame } from 'lucide-react';
 import { PlayerCategory } from '../types';
+import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
 
 export const RankingView: React.FC = () => {
   const { rankingList } = useGame();
@@ -83,10 +84,10 @@ export const RankingView: React.FC = () => {
               2º LUGAR · PRATA
             </div>
             <img
-              src={rankingList[1].avatar}
+              src={resolvePlayerAvatar(rankingList[1].avatar, rankingList[1].name)}
               alt={rankingList[1].name}
               referrerPolicy="no-referrer"
-              className="w-16 h-16 rounded-full object-cover border-2 border-slate-400 shadow-lg mb-2 mt-2"
+              className="w-16 h-24 rounded-xl object-contain object-bottom bg-neutral-950 border-2 border-slate-400 shadow-lg mb-2 mt-2"
             />
             <h3 className="text-sm font-bold text-white">{rankingList[1].name}</h3>
             <span className="text-xs text-neutral-400">{rankingList[1].country}</span>
@@ -105,10 +106,10 @@ export const RankingView: React.FC = () => {
               1º LUGAR · CAMPEÃO N
             </div>
             <img
-              src={rankingList[0].avatar}
+              src={resolvePlayerAvatar(rankingList[0].avatar, rankingList[0].name)}
               alt={rankingList[0].name}
               referrerPolicy="no-referrer"
-              className="w-20 h-20 rounded-full object-cover border-4 border-yellow-400 shadow-xl mb-2 mt-2"
+              className="w-20 h-28 rounded-xl object-contain object-bottom bg-neutral-950 border-4 border-yellow-400 shadow-xl mb-2 mt-2"
             />
             <h3 className="text-base font-extrabold text-white">{rankingList[0].name}</h3>
             <span className="text-xs text-yellow-400/90 font-medium">{rankingList[0].country} · {rankingList[0].category}</span>
@@ -127,10 +128,10 @@ export const RankingView: React.FC = () => {
               3º LUGAR · BRONZE
             </div>
             <img
-              src={rankingList[2].avatar}
+              src={resolvePlayerAvatar(rankingList[2].avatar, rankingList[2].name)}
               alt={rankingList[2].name}
               referrerPolicy="no-referrer"
-              className="w-16 h-16 rounded-full object-cover border-2 border-amber-600 shadow-lg mb-2 mt-2"
+              className="w-16 h-24 rounded-xl object-contain object-bottom bg-neutral-950 border-2 border-amber-600 shadow-lg mb-2 mt-2"
             />
             <h3 className="text-sm font-bold text-white">{rankingList[2].name}</h3>
             <span className="text-xs text-neutral-400">{rankingList[2].country}</span>
@@ -169,10 +170,11 @@ export const RankingView: React.FC = () => {
                   <td className="p-3">
                     <div className="flex items-center gap-2.5">
                       <img
-                        src={player.avatar}
+                        src={resolvePlayerAvatar(player.avatar, player.name)}
                         alt={player.name}
                         referrerPolicy="no-referrer"
-                        className="w-8 h-8 rounded-full object-cover border border-neutral-700"
+                        style={{ filter: getAvatarFilter(player.avatar) }}
+                        className="w-8 h-11 rounded-lg object-contain object-bottom bg-neutral-950 border border-neutral-700 transition-all"
                       />
                       <span className="font-bold text-white">{player.name}</span>
                     </div>

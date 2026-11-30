@@ -67,8 +67,7 @@ export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
   jetConfig: DEFAULT_JET_CONFIG
 };
 
-const DEFAULT_AVATAR =
-  'https://api.dicebear.com/7.x/bottts/svg?seed=KingLudo&backgroundColor=ffc300,ff595e';
+const DEFAULT_AVATAR = 'futuristic:auto';
 const PLATFORM_CONFIG_FALLBACK_FILE =
   process.env.PLATFORM_CONFIG_PATH?.trim() || path.join(os.tmpdir(), 'nti_platform_config.json');
 
@@ -1442,7 +1441,7 @@ class DatabaseRepository {
 
       const affected: User[] = [];
       for (const slot of room.players) {
-        if (slot.isBot) continue;
+        if (slot.isBot || slot.adminControlled) continue;
         const u = this.memUsers.get(slot.userId);
         if (!u) continue;
         u.matchesPlayed += 1;
@@ -1496,8 +1495,8 @@ class DatabaseRepository {
 
       if (!isDemo && platformCommission > 0 && winnerSlot) {
         const commUserId =
-          room.players.find((p) => !p.isBot)?.userId || winnerSlot.userId;
-        if (!commUserId.startsWith('bot_')) {
+          room.players.find((p) => !p.isBot && !p.adminControlled)?.userId || winnerSlot.userId;
+        if (!commUserId.startsWith('bot_') && commUserId !== 'admin_n') {
           this.memTransactions.unshift({
             id: `tx_comm_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
             userId: commUserId,
@@ -1574,7 +1573,7 @@ class DatabaseRepository {
       let firstHumanUserId: string | null = null;
 
       for (const slot of room.players) {
-        if (slot.isBot) continue;
+        if (slot.isBot || slot.adminControlled) continue;
         if (!firstHumanUserId) firstHumanUserId = slot.userId;
 
         const uRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [

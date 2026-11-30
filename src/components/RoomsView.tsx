@@ -4,6 +4,7 @@ import { Currency, PlayerColor, BoardThemeId } from '../types';
 import { COLOR_HEX, COLOR_NAMES } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { BoardThemesModal } from './BoardThemesModal';
+import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
 import {
   Swords,
   Plus,
@@ -362,10 +363,12 @@ export const RoomsView: React.FC = () => {
                         {room.players.map((p) => (
                           <img
                             key={p.userId}
-                            src={p.avatar}
+                            src={resolvePlayerAvatar(p.avatar, p.name)}
                             alt={p.name}
                             title={p.name}
-                            className="w-7 h-7 rounded-full border-2 border-neutral-900 bg-neutral-800 object-cover"
+                            referrerPolicy="no-referrer"
+                            style={{ filter: getAvatarFilter(p.avatar) }}
+                            className="w-7 h-9 rounded-lg border-2 border-neutral-900 bg-neutral-950 object-contain object-bottom transition-all"
                           />
                         ))}
                       </div>

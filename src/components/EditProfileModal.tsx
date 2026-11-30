@@ -15,81 +15,12 @@ import {
   BellOff,
   Smartphone
 } from 'lucide-react';
-
-export const GAME_AVATARS = [
-  {
-    id: 'king',
-    name: 'Rei do Tabuleiro',
-    emoji: '👑',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=KingLudo&backgroundColor=ffc300,ff595e'
-  },
-  {
-    id: 'ninja',
-    name: 'Ninja dos Dados',
-    emoji: '🥷',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=DiceNinja&backgroundColor=1982c4,8ac926'
-  },
-  {
-    id: 'palanca',
-    name: 'Palanca Guerreiro',
-    emoji: '🦁',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=Palanca&backgroundColor=ff595e,ffca3a'
-  },
-  {
-    id: 'wizard',
-    name: 'Feiticeiro N',
-    emoji: '🧙',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=WizardLudo&backgroundColor=6a4c93,1982c4'
-  },
-  {
-    id: 'robot',
-    name: 'Robô Estrategista',
-    emoji: '🤖',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=CyberPawn&backgroundColor=06d6a0,118ab2'
-  },
-  {
-    id: 'warrior',
-    name: 'Guerreiro Luanda',
-    emoji: '⚡',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=KassomaGamer&backgroundColor=e76f51,f4a261'
-  },
-  {
-    id: 'fire',
-    name: 'Fogo dos 6',
-    emoji: '🔥',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=FireLudo&backgroundColor=fb8500,ffb703'
-  },
-  {
-    id: 'diamond',
-    name: 'Mestre Diamante',
-    emoji: '💎',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=DiamondMaster&backgroundColor=0077b6,90e0ef'
-  },
-  {
-    id: 'queen',
-    name: 'Rainha Dourada',
-    emoji: '👸',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=QueenWinner&backgroundColor=f72585,7209b7'
-  },
-  {
-    id: 'guardian',
-    name: 'Guardião do Tabuleiro',
-    emoji: '🛡️',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=GoldenGuard&backgroundColor=ffd166,06d6a0'
-  },
-  {
-    id: 'cyber',
-    name: 'Cibernético N',
-    emoji: '🎮',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=CyberN&backgroundColor=118ab2,073b4c'
-  },
-  {
-    id: 'ace',
-    name: 'Ás Vermelho',
-    emoji: '🎲',
-    url: 'https://api.dicebear.com/7.x/bottts/svg?seed=AceSix&backgroundColor=d90429,ef233c'
-  }
-];
+import {
+  FUTURISTIC_AVATARS,
+  resolvePlayerAvatar,
+  getFuturisticAvatarLabel,
+  getAvatarFilter
+} from '../utils/avatarHelper';
 
 interface EditProfileModalProps {
   isOpen: boolean;
@@ -112,7 +43,14 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
   const [name, setName] = useState(currentUser.name);
   const [phone, setPhone] = useState(currentUser.phone.replace('+244', '').trim());
   const [password, setPassword] = useState('');
-  const [selectedAvatar, setSelectedAvatar] = useState(currentUser.avatar);
+  const [selectedAvatar, setSelectedAvatar] = useState(() => {
+    const cur = (currentUser.avatar || '').trim();
+    if (!cur || cur.includes('api.dicebear.com')) return 'futuristic:auto';
+    if (cur.startsWith('futuristic:') && !FUTURISTIC_AVATARS.some((a) => a.key === cur)) {
+      return 'futuristic:auto';
+    }
+    return cur;
+  });
   const [showPassword, setShowPassword] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -196,64 +134,69 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
         )}
 
         <form onSubmit={handleSubmit} className="space-y-6">
-          {/* Section 1: Bonecos de Game (Avatares) */}
+          {/* Section 1: Personagens Futuristas de Corpo Inteiro */}
           <div>
             <div className="flex items-center justify-between mb-2">
               <label className="text-xs font-bold text-neutral-200 flex items-center gap-1.5 uppercase tracking-wider">
                 <Sparkles className="w-4 h-4 text-yellow-400" />
-                <span>Escolha o seu Boneco de Game:</span>
+                <span>Escolha o seu Personagem Futurista:</span>
               </label>
               <span className="text-[10px] text-yellow-400 font-bold bg-neutral-900 px-2 py-0.5 rounded-full border border-neutral-800">
-                12 Personagens
+                Corpo Inteiro · M/F
               </span>
             </div>
 
             {/* Avatar Preview */}
             <div className="flex items-center gap-4 p-3 bg-neutral-950/80 border border-neutral-800 rounded-2xl mb-3">
-              <div className="relative w-16 h-16 rounded-2xl overflow-hidden border-2 border-yellow-400 bg-neutral-900 shadow-md shrink-0">
+              <div className="relative w-28 h-36 rounded-2xl overflow-hidden border-2 border-yellow-400 bg-neutral-900 shadow-md shrink-0">
                 <img
-                  src={selectedAvatar}
+                  src={resolvePlayerAvatar(selectedAvatar, name)}
                   alt="Avatar Selecionado"
-                  className="w-full h-full object-cover"
+                  style={{ filter: getAvatarFilter(selectedAvatar) }}
+                  className="w-full h-full object-contain object-bottom scale-105 transition-all"
                 />
               </div>
               <div className="text-xs">
                 <span className="text-neutral-400 block text-[10px]">Personagem Ativa:</span>
                 <span className="text-white font-black text-sm block">
-                  {GAME_AVATARS.find(a => a.url === selectedAvatar)?.name || 'Boneco Personalizado'}
+                  {getFuturisticAvatarLabel(selectedAvatar, name)}
                 </span>
-                <span className="text-yellow-400 text-[10px] font-semibold">
-                  Aparece nas peças, mesas e rankings
+                <span className="text-yellow-400 text-[10px] font-semibold block mt-0.5">
+                  Estilo futurista com dado gigante e dinheiro · ajustado ao nome
                 </span>
               </div>
             </div>
 
             {/* Avatar Grid */}
-            <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5 max-h-48 overflow-y-auto p-1 scrollbar-thin">
-              {GAME_AVATARS.map((avatar) => {
-                const isSelected = selectedAvatar === avatar.url;
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 p-1 max-h-64 overflow-y-auto scrollbar-thin">
+              {FUTURISTIC_AVATARS.map((avatar) => {
+                const isSelected = selectedAvatar === avatar.key;
+                const previewSrc = avatar.url || resolvePlayerAvatar('futuristic:auto', name);
                 return (
                   <button
                     key={avatar.id}
                     type="button"
-                    onClick={() => setSelectedAvatar(avatar.url)}
-                    className={`relative aspect-square rounded-2xl p-1 border-2 transition-all group flex flex-col items-center justify-center ${
+                    onClick={() => setSelectedAvatar(avatar.key)}
+                    className={`relative aspect-[3/4] rounded-2xl p-1 border-2 transition-all group flex flex-col items-center justify-end overflow-hidden bg-neutral-950 ${
                       isSelected
-                        ? 'border-yellow-400 bg-yellow-400/20 scale-105 shadow-lg shadow-yellow-500/20 ring-2 ring-yellow-400/40'
-                        : 'border-neutral-800 bg-neutral-900/60 hover:border-neutral-600 hover:scale-102'
+                        ? 'border-yellow-400 bg-yellow-400/15 scale-105 shadow-lg shadow-yellow-500/20 ring-2 ring-yellow-400/40'
+                        : 'border-neutral-800 hover:border-neutral-600'
                     }`}
-                    title={avatar.name}
+                    title={avatar.description}
                   >
                     <img
-                      src={avatar.url}
+                      src={previewSrc}
                       alt={avatar.name}
-                      className="w-full h-full object-contain rounded-xl"
+                      style={{ filter: getAvatarFilter(avatar.key) }}
+                      className="w-full h-full object-contain object-bottom rounded-xl transition-all"
                     />
-                    <span className="absolute bottom-1 right-1 text-xs">
-                      {avatar.emoji}
-                    </span>
+                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-1 py-1 text-center">
+                      <span className="text-[9px] font-bold text-white leading-tight block truncate">
+                        {avatar.emoji} {avatar.id === 'auto' ? 'Auto (M/F)' : avatar.name.split(' ')[0]}
+                      </span>
+                    </div>
                     {isSelected && (
-                      <div className="absolute top-1 right-1 w-4 h-4 rounded-full bg-yellow-400 flex items-center justify-center">
+                      <div className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full bg-yellow-400 flex items-center justify-center shadow">
                         <Check className="w-2.5 h-2.5 text-black font-black" />
                       </div>
                     )}

@@ -41,6 +41,7 @@ import {
 import { COLOR_HEX } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
+import { resolvePlayerAvatar } from '../utils/avatarHelper';
 
 export const AdminPanel: React.FC = () => {
   const {
@@ -59,7 +60,8 @@ export const AdminPanel: React.FC = () => {
     adminReplySupport,
     adminToggleUserSuspension,
     adminSetUserBotDifficulty,
-    joinRoom,
+    spectateRoomAsAdmin,
+    takeoverBotInRoom,
     addBotToRoom,
     setPlayerBotMode,
     setRoomBotMode,
@@ -637,6 +639,8 @@ export const AdminPanel: React.FC = () => {
                   const playerSummary = allPlayers.find((ap) => ap.id === ou.userId);
                   const currentDiff = playerSummary?.botDifficulty === 'hard' ? 'hard' : 'medium';
                   const isBusy = busyActionId === `botdiff_${ou.userId}`;
+                  const onlineRoom = ou.roomId ? rooms.find((r) => r.id === ou.roomId) : undefined;
+                  const roomHasBot = Boolean(onlineRoom?.players.some((p) => p.isBot));
                   return (
                     <div
                       key={ou.userId}
@@ -646,10 +650,10 @@ export const AdminPanel: React.FC = () => {
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className="relative shrink-0">
                             <img
-                              src={ou.avatar}
+                              src={resolvePlayerAvatar(ou.avatar, ou.name)}
                               alt={ou.name}
                               referrerPolicy="no-referrer"
-                              className="w-9 h-9 rounded-full object-cover border border-emerald-500/70"
+                              className="w-10 h-14 rounded-xl object-contain object-bottom bg-neutral-900 border border-emerald-500/70"
                             />
                             <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-neutral-950" />
                           </div>
@@ -676,19 +680,28 @@ export const AdminPanel: React.FC = () => {
                         </span>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-800/80">
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-800/80 flex-wrap">
                         {ou.status === 'IN_ROOM' && ou.roomId ? (
-                          <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                             <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 truncate">
                               Mesa: {ou.roomCode || ou.roomName}
                             </span>
                             <button
                               type="button"
-                              onClick={() => joinRoom(ou.roomId!)}
-                              className="text-[10px] font-bold text-white bg-neutral-800 hover:bg-neutral-700 px-2 py-0.5 rounded"
+                              onClick={() => spectateRoomAsAdmin(ou.roomId!)}
+                              className="text-[10px] font-bold text-white bg-neutral-800 hover:bg-neutral-700 px-2 py-0.5 rounded border border-neutral-700"
                             >
-                              Entrar
+                              Assistir
                             </button>
+                            {roomHasBot && (
+                              <button
+                                type="button"
+                                onClick={() => takeoverBotInRoom(ou.roomId!)}
+                                className="text-[10px] font-bold text-amber-200 bg-amber-600/25 hover:bg-amber-600/40 px-2 py-0.5 rounded border border-amber-500/60"
+                              >
+                                Trocar c/ Bot
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-800/60">
@@ -1412,6 +1425,11 @@ export const AdminPanel: React.FC = () => {
                           <span className="text-[10px] font-bold bg-neutral-800 text-neutral-300 px-1.5 py-0.5 rounded">
                             {room.status}
                           </span>
+                          {room.isPrivate && (
+                            <span className="text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-700/50 px-1.5 py-0.5 rounded">
+                              Sala Fechada
+                            </span>
+                          )}
                           {room.isDemo && (
                             <span className="text-[10px] font-bold bg-sky-950 text-sky-300 px-1.5 py-0.5 rounded">
                               DEMO
@@ -1430,11 +1448,22 @@ export const AdminPanel: React.FC = () => {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => joinRoom(room.id)}
-                          className="px-3 py-1.5 bg-neutral-800 text-white rounded-lg text-xs font-bold hover:bg-neutral-700"
+                          onClick={() => spectateRoomAsAdmin(room.id)}
+                          className="px-3 py-1.5 bg-neutral-800 text-white rounded-lg text-xs font-bold hover:bg-neutral-700 border border-neutral-700 flex items-center gap-1"
                         >
-                          Entrar na Sala
+                          <Eye className="w-3.5 h-3.5 text-yellow-400" />
+                          Assistir / Abrir Sala
                         </button>
+                        {room.players.some((p) => p.isBot) && (
+                          <button
+                            type="button"
+                            onClick={() => takeoverBotInRoom(room.id)}
+                            className="px-3 py-1.5 bg-amber-600/25 hover:bg-amber-600/40 text-amber-200 border border-amber-500/60 rounded-lg text-xs font-bold flex items-center gap-1"
+                          >
+                            <Bot className="w-3.5 h-3.5 text-amber-300" />
+                            Trocar c/ Bot (Jogar)
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1507,7 +1536,16 @@ export const AdminPanel: React.FC = () => {
                                   {p.isBot ? '· Bot IA' : p.botAutoPlay ? '· Auto-Bot' : '· Humano'}
                                 </span>
                               </div>
-                              <div className="flex items-center gap-1 shrink-0">
+                              <div className="flex items-center gap-1 flex-wrap shrink-0">
+                                {p.isBot && (
+                                  <button
+                                    type="button"
+                                    onClick={() => takeoverBotInRoom(room.id, p.userId)}
+                                    className="px-2 py-1 rounded text-[10px] font-bold border bg-amber-600/25 border-amber-500/70 text-amber-200 hover:bg-amber-600/40 transition-all"
+                                  >
+                                    Trocar c/ este Bot
+                                  </button>
+                                )}
                                 {!p.isBot && (
                                   <button
                                     type="button"

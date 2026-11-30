@@ -95,6 +95,10 @@ const clientsMap = new Map<WebSocket, ClientMeta>();
 const rollingTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
 const botTurnTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
 const roomMatchEpoch = new Map<string, number>();
+const adminReplacedBotMap = new Map<
+  string,
+  { botUserId: string; name: string; avatar: string; botDifficulty: BotDifficulty }
+>();
 
 let platformConfig: PlatformConfig = DEFAULT_PLATFORM_CONFIG;
 
@@ -109,9 +113,9 @@ function bumpRoomEpoch(roomId: string): number {
 }
 
 const BOT_PROFILES = [
-  { name: 'Bot Kilamba (IA)', avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=BotKilamba&backgroundColor=2563eb' },
-  { name: 'Bot Benguela (IA)', avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=BotBenguela&backgroundColor=16a34a' },
-  { name: 'Bot Huambo (IA)', avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=BotHuambo&backgroundColor=eab308' }
+  { name: 'Bot Kilamba (IA)', avatar: 'futuristic:male-red' },
+  { name: 'Bot Nzinga (IA)', avatar: 'futuristic:female-gold' },
+  { name: 'Bot Huambo (IA)', avatar: 'futuristic:male-gold' }
 ];
 
 function createBotSlot(
@@ -860,16 +864,99 @@ async function joinClientToRoom(
   return { ok: true, room: updatedRoom };
 }
 
+function clearReplacedBotsForRoom(roomId: string) {
+  const prefix = `${roomId}:`;
+  for (const key of Array.from(adminReplacedBotMap.keys())) {
+    if (key.startsWith(prefix)) {
+      adminReplacedBotMap.delete(key);
+    }
+  }
+}
+
+function releaseAdminBotControl(roomId: string, adminUserId: string): Room | null {
+  const room = roomsMap.get(roomId);
+  if (!room) return null;
+
+  const targetSlot =
+    room.players.find((p) => p.adminControlled && p.userId === adminUserId) ||
+    room.players.find((p) => p.adminControlled);
+  if (!targetSlot) return null;
+
+  const mapKey = `${roomId}:${targetSlot.color}`;
+  const saved = adminReplacedBotMap.get(mapKey);
+  adminReplacedBotMap.delete(mapKey);
+
+  const fallbackProfile = BOT_PROFILES[0];
+  const restoredBotUserId = saved?.botUserId || `bot_${targetSlot.color}_${Date.now()}`;
+  const restoredBotName = saved?.name || fallbackProfile.name;
+  const restoredBotAvatar = saved?.avatar || fallbackProfile.avatar;
+  const restoredDifficulty: BotDifficulty =
+    saved?.botDifficulty || targetSlot.botDifficulty || room.botDifficulty || 'medium';
+
+  const updatedPlayers = room.players.map((p) => {
+    if (p.color !== targetSlot.color) return p;
+    return {
+      ...p,
+      userId: restoredBotUserId,
+      name: restoredBotName,
+      avatar: restoredBotAvatar,
+      isBot: true,
+      botAutoPlay: false,
+      botDifficulty: restoredDifficulty,
+      isConnected: true,
+      adminControlled: false,
+      category: 'Ouro' as PlayerCategory
+    };
+  });
+
+  const sysMsg: ChatMessage = {
+    id: `sys_admin_release_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    userId: 'system',
+    userName: 'N – Admin',
+    text: `Administrador devolveu o lugar ao ${restoredBotName}.`,
+    timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+    isSystem: true
+  };
+
+  const updatedRoom: Room = {
+    ...room,
+    players: updatedPlayers,
+    boardState: {
+      ...room.boardState,
+      lastAction: `🤖 Administrador devolveu o lugar ao ${restoredBotName}.`
+    },
+    chat: [...room.chat.slice(-80), sysMsg]
+  };
+
+  roomsMap.set(roomId, updatedRoom);
+  return updatedRoom;
+}
+
 async function removeClientFromCurrentRoom(meta: ClientMeta) {
   if (!meta.roomId) return;
   const room = roomsMap.get(meta.roomId);
   const prevRoomId = meta.roomId;
   meta.roomId = null;
 
-  if (!room) return;
+  if (!room) {
+    broadcastAdminOnlineUsers();
+    return;
+  }
 
   const leavingPlayer = room.players.find((p) => p.userId === meta.userId);
-  if (!leavingPlayer) return;
+  if (!leavingPlayer) {
+    broadcastAdminOnlineUsers();
+    return;
+  }
+
+  // If Admin temporarily took over a Bot seat, cleanly hand the seat back to the Bot without disrupting the match
+  if (leavingPlayer.adminControlled) {
+    releaseAdminBotControl(prevRoomId, meta.userId);
+    broadcastRoomState(prevRoomId);
+    broadcastRoomsList();
+    scheduleBotTurnIfNeeded(prevRoomId);
+    return;
+  }
 
   // Refund stake if leaving BEFORE the match started
   if (room.status === 'WAITING' && room.betAmount > 0 && !leavingPlayer.isBot) {
@@ -890,6 +977,7 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
   // If no human players remain in the room, clear timers and remove/reset the room
   if (remainingHumans.length === 0) {
     clearRoomTimers(room.id);
+    clearReplacedBotsForRoom(room.id);
     if (room.id.startsWith('pub_')) {
       const resetSeed = createEmptyRoom({
         id: room.id,
@@ -1887,7 +1975,8 @@ async function startServer() {
       const adminToken = createSessionToken(targetUserId, true);
       res.json({
         token: adminToken,
-        user
+        user,
+        userId: targetUserId
       });
     } catch (err) {
       console.error('[N – API] admin auth error:', err);
@@ -2606,7 +2695,7 @@ async function startServer() {
       userId: '',
       userName: 'Jogador',
       userPhone: '',
-      userAvatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=KingLudo',
+      userAvatar: 'futuristic:auto',
       userCategory: 'Bronze',
       isAdmin: false,
       roomId: null,
@@ -3127,6 +3216,153 @@ async function startServer() {
         return;
       }
 
+      if (type === 'room:admin_spectate') {
+        if (!meta.userId || !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Acesso restrito ao Administrador.' });
+          return;
+        }
+        const roomId = String(msg.roomId || '');
+        const room = roomsMap.get(roomId);
+        if (!room) {
+          sendToClient(ws, { type: 'error', message: 'Esta mesa já não existe ou foi encerrada.' });
+          return;
+        }
+        if (meta.roomId && meta.roomId !== room.id) {
+          await removeClientFromCurrentRoom(meta);
+        }
+        meta.roomId = room.id;
+        sendToClient(ws, { type: 'room:joined', room });
+        broadcastAdminOnlineUsers();
+        return;
+      }
+
+      if (type === 'room:admin_takeover_bot') {
+        if (!meta.userId || !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Apenas o Administrador pode assumir o lugar de um Bot.' });
+          return;
+        }
+        const roomId = String(msg.roomId || meta.roomId || '');
+        let room = roomsMap.get(roomId);
+        if (!room) {
+          sendToClient(ws, { type: 'error', message: 'Esta mesa já não existe ou foi encerrada.' });
+          return;
+        }
+
+        const alreadyNormalHuman = room.players.some(
+          (p) => p.userId === meta.userId && !p.isBot && !p.adminControlled
+        );
+        if (alreadyNormalHuman) {
+          sendToClient(ws, { type: 'error', message: 'Já está a jogar nesta mesa como jogador titular.' });
+          return;
+        }
+
+        if (meta.roomId && meta.roomId !== room.id) {
+          await removeClientFromCurrentRoom(meta);
+          room = roomsMap.get(roomId);
+          if (!room) {
+            sendToClient(ws, { type: 'error', message: 'Esta mesa já não existe.' });
+            return;
+          }
+        }
+
+        const alreadyHoldingOtherBot = room.players.find(
+          (p) => p.adminControlled && p.userId === meta.userId
+        );
+        if (alreadyHoldingOtherBot) {
+          const released = releaseAdminBotControl(room.id, meta.userId);
+          if (released) room = released;
+        }
+
+        const requestedBotUserId = typeof msg.botUserId === 'string' ? msg.botUserId : '';
+        const botSlot = requestedBotUserId
+          ? room.players.find((p) => p.userId === requestedBotUserId && p.isBot)
+          : room.players.find((p) => p.isBot && !p.resigned) || room.players.find((p) => p.isBot);
+
+        if (!botSlot) {
+          sendToClient(ws, { type: 'error', message: 'Não existe nenhum Bot disponível nesta mesa para trocar de lugar.' });
+          return;
+        }
+
+        adminReplacedBotMap.set(`${room.id}:${botSlot.color}`, {
+          botUserId: botSlot.userId,
+          name: botSlot.name,
+          avatar: botSlot.avatar,
+          botDifficulty: botSlot.botDifficulty || room.botDifficulty || 'medium'
+        });
+
+        const adminDisplayName = meta.userName || 'Administrador N';
+        const adminAvatar = meta.userAvatar || 'futuristic:auto';
+
+        const isBotsTurn = room.boardState.currentTurnColor === botSlot.color;
+        if (isBotsTurn) {
+          const existingBotTimer = botTurnTimeouts.get(room.id);
+          if (existingBotTimer) {
+            clearTimeout(existingBotTimer);
+            botTurnTimeouts.delete(room.id);
+          }
+        }
+
+        const updatedPlayers = room.players.map((p) => {
+          if (p.color !== botSlot.color) return p;
+          return {
+            ...p,
+            userId: meta.userId,
+            name: adminDisplayName,
+            avatar: adminAvatar,
+            isBot: false,
+            botAutoPlay: false,
+            isConnected: true,
+            adminControlled: true,
+            category: meta.userCategory || p.category
+          };
+        });
+
+        const updatedRoom: Room = {
+          ...room,
+          players: updatedPlayers,
+          boardState: {
+            ...room.boardState,
+            isRolling: isBotsTurn && !room.boardState.hasRolled ? false : room.boardState.isRolling,
+            turnTimer: isBotsTurn ? TURN_SECONDS : room.boardState.turnTimer,
+            lastAction: `🛡️ Administrador (${adminDisplayName}) assumiu o lugar do ${botSlot.name}!`
+          },
+          chat: [
+            ...room.chat.slice(-80),
+            {
+              id: `sys_takeover_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              userId: 'system',
+              userName: 'N – Admin',
+              text: `Administrador assumiu o lugar de ${botSlot.name} (${botSlot.color.toUpperCase()}).`,
+              timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+              isSystem: true
+            }
+          ]
+        };
+
+        meta.roomId = updatedRoom.id;
+        roomsMap.set(updatedRoom.id, updatedRoom);
+        sendToClient(ws, { type: 'room:joined', room: updatedRoom });
+        broadcastRoomState(updatedRoom.id);
+        broadcastRoomsList();
+        return;
+      }
+
+      if (type === 'room:admin_release_to_bot') {
+        if (!meta.userId || !meta.isAdmin) {
+          sendToClient(ws, { type: 'error', message: 'Acesso restrito ao Administrador.' });
+          return;
+        }
+        const roomId = String(msg.roomId || meta.roomId || '');
+        if (!roomId) return;
+        const released = releaseAdminBotControl(roomId, meta.userId);
+        if (!released) return;
+        meta.roomId = roomId;
+        broadcastRoomState(roomId);
+        broadcastRoomsList();
+        scheduleBotTurnIfNeeded(roomId);
+        return;
+      }
+
       if (type === 'room:join') {
         if (!meta.userId) {
           sendToClient(ws, { type: 'error', message: 'Inicie sessão para entrar numa mesa.' });
@@ -3420,13 +3656,13 @@ async function startServer() {
         const roomId = String(msg.roomId || meta.roomId || '');
         const room = roomsMap.get(roomId);
         if (!room) return;
-        if (!room.players.some((p) => p.userId === meta.userId)) return;
+        if (!room.players.some((p) => p.userId === meta.userId) && !meta.isAdmin) return;
 
         // If restarting a finished paid match, deduct stakes again server-side
         if (room.status === 'FINISHED' && room.betAmount > 0) {
           const debitedIds: string[] = [];
           for (const slot of room.players) {
-            if (slot.isBot) continue;
+            if (slot.isBot || slot.adminControlled) continue;
             const d = await db.debitMatchStake({
               userId: slot.userId,
               currency: room.currency,
@@ -3537,9 +3773,15 @@ async function startServer() {
           if (!hasOtherSocket) {
             const pIdx = room.players.findIndex((p) => p.userId === closingMeta.userId);
             if (pIdx !== -1) {
-              room.players[pIdx] = { ...room.players[pIdx], isConnected: false };
-              roomsMap.set(room.id, room);
-              broadcastRoomState(room.id);
+              if (room.players[pIdx].adminControlled) {
+                releaseAdminBotControl(room.id, closingMeta.userId);
+                broadcastRoomState(room.id);
+                scheduleBotTurnIfNeeded(room.id);
+              } else {
+                room.players[pIdx] = { ...room.players[pIdx], isConnected: false };
+                roomsMap.set(room.id, room);
+                broadcastRoomState(room.id);
+              }
             }
           }
         }

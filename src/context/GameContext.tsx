@@ -93,6 +93,9 @@ interface GameContextType {
   addBotToRoom: (difficulty?: BotDifficulty, roomId?: string) => void;
   setPlayerBotMode: (targetUserId: string, mode: 'off' | BotDifficulty, roomId?: string) => void;
   setRoomBotMode: (mode: BotDifficulty, applyToAllPlayers?: boolean, roomId?: string) => void;
+  spectateRoomAsAdmin: (roomId: string) => void;
+  takeoverBotInRoom: (roomId: string, botUserId?: string) => void;
+  releaseAdminSeatToBot: (roomId?: string) => void;
   startMatch: () => void;
   leaveCurrentRoom: () => void;
   restartMatch: () => void;
@@ -207,7 +210,7 @@ const GUEST_USER: User = {
   name: 'Jogador',
   phone: '',
   email: '',
-  avatar: 'https://api.dicebear.com/7.x/bottts/svg?seed=KingLudo&backgroundColor=ffc300,ff595e',
+  avatar: 'futuristic:auto',
   role: 'player',
   category: 'Bronze',
   kzBalance: 0,
@@ -1013,7 +1016,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const loginAdmin = async (pin: string): Promise<ActionResult> => {
-    const res = await apiJson<{ token: string; user: User | null }>('/api/auth/admin', {
+    const res = await apiJson<{ token: string; user: User | null; userId?: string }>('/api/auth/admin', {
       method: 'POST',
       token: authToken || undefined,
       body: { pin }
@@ -1033,7 +1036,13 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         role: 'admin'
       }));
     } else {
-      setCurrentUser((prev) => ({ ...prev, role: 'admin', name: 'Administrador N' }));
+      setCurrentUser((prev) => ({
+        ...prev,
+        id: res.data.userId || 'admin_n',
+        role: 'admin',
+        name: 'Administrador N',
+        avatar: 'futuristic:auto'
+      }));
     }
     setIsLoggedIn(true);
     setActiveTab('admin');
@@ -1306,6 +1315,34 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       roomId: targetRoomId,
       mode,
       applyToAllPlayers
+    });
+  };
+
+  const spectateRoomAsAdmin = (roomId: string) => {
+    if (!isAdminUnlocked || !roomId) return;
+    setRoomError(null);
+    sendWs({ type: 'room:admin_spectate', roomId });
+  };
+
+  const takeoverBotInRoom = (roomId: string, botUserId?: string) => {
+    if (!isAdminUnlocked || !roomId) return;
+    setRoomError(null);
+    soundManager.playCoin();
+    sendWs({
+      type: 'room:admin_takeover_bot',
+      roomId,
+      botUserId
+    });
+  };
+
+  const releaseAdminSeatToBot = (roomIdOverride?: string) => {
+    const targetRoomId = roomIdOverride || selectedRoom?.id;
+    if (!isAdminUnlocked || !targetRoomId) return;
+    setRoomError(null);
+    soundManager.playCoin();
+    sendWs({
+      type: 'room:admin_release_to_bot',
+      roomId: targetRoomId
     });
   };
 
@@ -1996,6 +2033,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         addBotToRoom,
         setPlayerBotMode,
         setRoomBotMode,
+        spectateRoomAsAdmin,
+        takeoverBotInRoom,
+        releaseAdminSeatToBot,
         startMatch,
         leaveCurrentRoom,
         restartMatch,

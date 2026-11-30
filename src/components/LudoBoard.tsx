@@ -37,6 +37,7 @@ import { ThemePieceFigure } from './ThemePieceFigure';
 import { PieceCaptureSkillFX } from './PieceCaptureSkillFX';
 import { getBaseCaptureSkill, CaptureSkillDef } from '../utils/captureSkills';
 import { soundManager, DICE_SOUND_OPTIONS, DiceSoundPreset } from '../utils/soundEffects';
+import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
 
 function nearestCongruentAngle(current: number, targetBase: number, angularVel: number): number {
   let diff = ((targetBase - current) % 360 + 540) % 360 - 180;
@@ -264,6 +265,8 @@ export const LudoBoard: React.FC = () => {
     addBotToRoom,
     setPlayerBotMode,
     setRoomBotMode,
+    takeoverBotInRoom,
+    releaseAdminSeatToBot,
     startMatch,
     restartMatch,
     rollDice,
@@ -1210,7 +1213,27 @@ export const LudoBoard: React.FC = () => {
                       {p.name}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1 flex-wrap shrink-0">
+                    {p.isBot && (
+                      <button
+                        type="button"
+                        onClick={() => takeoverBotInRoom(selectedRoom.id, p.userId)}
+                        className="px-2 py-1 rounded text-[10px] font-bold border bg-amber-600/25 border-amber-500/70 text-amber-200 hover:bg-amber-600/40 transition-all"
+                        title="Trocar de lugar com este Bot para jogar no lugar dele"
+                      >
+                        Assumir Bot
+                      </button>
+                    )}
+                    {p.adminControlled && p.userId === currentUser.id && (
+                      <button
+                        type="button"
+                        onClick={() => releaseAdminSeatToBot(selectedRoom.id)}
+                        className="px-2 py-1 rounded text-[10px] font-bold border bg-emerald-600/25 border-emerald-400/70 text-emerald-200 hover:bg-emerald-600/40 transition-all"
+                        title="Devolver este lugar para o Bot continuar a jogar"
+                      >
+                        Devolver Bot
+                      </button>
+                    )}
                     {!p.isBot && (
                       <button
                         type="button"
@@ -1325,14 +1348,19 @@ export const LudoBoard: React.FC = () => {
                   />
                 )}
                 <div className="flex items-center gap-3">
-                  <div className="relative">
-                    <img
-                      src={p.avatar}
-                      alt={p.name}
-                      referrerPolicy="no-referrer"
-                      className="w-10 h-10 rounded-full object-cover border-2"
+                  <div className="relative shrink-0">
+                    <div
+                      className="w-18 h-24 sm:w-20 sm:h-28 rounded-xl bg-neutral-950 overflow-hidden border-2 shadow-lg"
                       style={{ borderColor: COLOR_HEX[p.color].bg }}
-                    />
+                    >
+                      <img
+                        src={resolvePlayerAvatar(p.avatar, p.name)}
+                        alt={p.name}
+                        referrerPolicy="no-referrer"
+                        style={{ filter: getAvatarFilter(p.avatar) }}
+                        className="w-full h-full object-contain object-bottom scale-105 transition-all"
+                      />
+                    </div>
                     <div
                       className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-bold text-white border border-black"
                       style={{ backgroundColor: COLOR_HEX[p.color].bg }}
@@ -1357,6 +1385,8 @@ export const LudoBoard: React.FC = () => {
                             ? isAdminUnlocked && playerDiff === 'hard'
                               ? 'bg-red-950 text-red-300 border border-red-600/70'
                               : 'bg-blue-950 text-blue-300 border border-blue-700/60'
+                            : p.adminControlled
+                            ? 'bg-amber-950 text-amber-300 border border-amber-500/70'
                             : p.botAutoPlay
                             ? isAdminUnlocked && playerDiff === 'hard'
                               ? 'bg-red-950/90 text-red-300 border border-red-600/70'
@@ -1370,6 +1400,8 @@ export const LudoBoard: React.FC = () => {
                           ? isAdminUnlocked
                             ? `🤖 BOT · ${playerDiff === 'hard' ? 'DIFÍCIL' : 'MÉDIO'}`
                             : '🤖 BOT (IA)'
+                          : p.adminControlled
+                          ? '🛡️ ADMIN NO BOT'
                           : p.botAutoPlay
                           ? isAdminUnlocked
                             ? `🤖 AUTO · ${playerDiff === 'hard' ? 'DIFÍCIL' : 'MÉDIO'}`
@@ -1457,6 +1489,24 @@ export const LudoBoard: React.FC = () => {
                         Difícil
                       </button>
                     </div>
+                    {p.isBot && (
+                      <button
+                        type="button"
+                        onClick={() => takeoverBotInRoom(selectedRoom.id, p.userId)}
+                        className="mt-1.5 w-full py-1.5 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider border bg-amber-600/25 border-amber-500/70 text-amber-200 hover:bg-amber-600/40 transition-all"
+                      >
+                        Trocar Lugar com este Bot (Jogar)
+                      </button>
+                    )}
+                    {p.adminControlled && p.userId === currentUser.id && (
+                      <button
+                        type="button"
+                        onClick={() => releaseAdminSeatToBot(selectedRoom.id)}
+                        className="mt-1.5 w-full py-1.5 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider border bg-emerald-600/25 border-emerald-400/70 text-emerald-200 hover:bg-emerald-600/40 transition-all"
+                      >
+                        Devolver Lugar ao Bot
+                      </button>
+                    )}
                   </div>
                 )}
 
