@@ -1846,7 +1846,7 @@ export const LudoBoard: React.FC = () => {
                     </div>
 
                     {/* Start early if >= 2 players, OR add an optional Bot if host wants */}
-                    {isHost && players.length >= 2 && (
+                    {(isHost || isAdminUnlocked) && players.length >= 2 && (
                       <button
                         type="button"
                         onClick={startMatch}

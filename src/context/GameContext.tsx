@@ -1028,21 +1028,37 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     soundManager.playCoin();
     writeStoredToken(ADMIN_TOKEN_STORAGE_KEY, res.data.token);
+    adminTokenRef.current = res.data.token;
+    isAdminUnlockedRef.current = true;
     setAdminToken(res.data.token);
     setIsAdminUnlocked(true);
     if (res.data.user) {
-      setCurrentUser((prev) => ({
-        ...(res.data.user || prev),
-        role: 'admin'
-      }));
+      setCurrentUser((prev) => {
+        const nextUser: User = { ...(res.data.user || prev), role: 'admin' };
+        currentUserRef.current = nextUser;
+        return nextUser;
+      });
     } else {
-      setCurrentUser((prev) => ({
-        ...prev,
-        id: res.data.userId || 'admin_n',
-        role: 'admin',
-        name: 'Administrador N',
-        avatar: 'futuristic:auto'
-      }));
+      setCurrentUser((prev) => {
+        const nextUser: User = {
+          ...prev,
+          id: res.data.userId || 'admin_n',
+          role: 'admin',
+          name: 'Administrador N',
+          avatar: 'futuristic:auto'
+        };
+        currentUserRef.current = nextUser;
+        return nextUser;
+      });
+    }
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'auth:hello',
+          token: authTokenRef.current || res.data.token,
+          adminToken: res.data.token
+        })
+      );
     }
     setIsLoggedIn(true);
     setActiveTab('admin');
@@ -1321,7 +1337,11 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const spectateRoomAsAdmin = (roomId: string) => {
     if (!isAdminUnlocked || !roomId) return;
     setRoomError(null);
-    sendWs({ type: 'room:admin_spectate', roomId });
+    sendWs({
+      type: 'room:admin_spectate',
+      roomId,
+      adminToken: adminTokenRef.current || undefined
+    });
   };
 
   const takeoverBotInRoom = (roomId: string, botUserId?: string) => {
@@ -1331,7 +1351,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     sendWs({
       type: 'room:admin_takeover_bot',
       roomId,
-      botUserId
+      botUserId,
+      adminToken: adminTokenRef.current || undefined
     });
   };
 
@@ -1342,7 +1363,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     soundManager.playCoin();
     sendWs({
       type: 'room:admin_release_to_bot',
-      roomId: targetRoomId
+      roomId: targetRoomId,
+      adminToken: adminTokenRef.current || undefined
     });
   };
 

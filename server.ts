@@ -398,7 +398,7 @@ function broadcastRoomState(roomId: string) {
   for (const [ws, meta] of clientsMap.entries()) {
     if (
       ws.readyState === WebSocket.OPEN &&
-      (meta.roomId === roomId || room.players.some((p) => p.userId === meta.userId))
+      (meta.isAdmin || meta.roomId === roomId || room.players.some((p) => p.userId === meta.userId))
     ) {
       ws.send(serialized);
     }
@@ -1967,10 +1967,7 @@ async function startServer() {
         return;
       }
       const currentClaims = getBearerClaims(req);
-      let user = currentClaims ? await db.getUserById(currentClaims.userId) : null;
-      if (!user) {
-        user = await db.getUserById('usr_ao_kassoma');
-      }
+      const user = currentClaims ? await db.getUserById(currentClaims.userId) : null;
       const targetUserId = user?.id || 'admin_n';
       const adminToken = createSessionToken(targetUserId, true);
       res.json({
@@ -3217,6 +3214,16 @@ async function startServer() {
       }
 
       if (type === 'room:admin_spectate') {
+        if (!meta.isAdmin && typeof msg.adminToken === 'string') {
+          const fallbackAdmin = verifySessionToken(msg.adminToken);
+          if (fallbackAdmin?.isAdmin) {
+            meta.isAdmin = true;
+            if (!meta.userId) {
+              meta.userId = fallbackAdmin.userId || 'admin_n';
+              meta.userName = 'Administrador N';
+            }
+          }
+        }
         if (!meta.userId || !meta.isAdmin) {
           sendToClient(ws, { type: 'error', message: 'Acesso restrito ao Administrador.' });
           return;
@@ -3237,6 +3244,16 @@ async function startServer() {
       }
 
       if (type === 'room:admin_takeover_bot') {
+        if (!meta.isAdmin && typeof msg.adminToken === 'string') {
+          const fallbackAdmin = verifySessionToken(msg.adminToken);
+          if (fallbackAdmin?.isAdmin) {
+            meta.isAdmin = true;
+            if (!meta.userId) {
+              meta.userId = fallbackAdmin.userId || 'admin_n';
+              meta.userName = 'Administrador N';
+            }
+          }
+        }
         if (!meta.userId || !meta.isAdmin) {
           sendToClient(ws, { type: 'error', message: 'Apenas o Administrador pode assumir o lugar de um Bot.' });
           return;
@@ -3274,12 +3291,27 @@ async function startServer() {
         }
 
         const requestedBotUserId = typeof msg.botUserId === 'string' ? msg.botUserId : '';
-        const botSlot = requestedBotUserId
+        let botSlot = requestedBotUserId
           ? room.players.find((p) => p.userId === requestedBotUserId && p.isBot)
           : room.players.find((p) => p.isBot && !p.resigned) || room.players.find((p) => p.isBot);
 
+        // If the room has no bot yet but still has an open seat (e.g. player waiting or playing with open seat),
+        // create a bot slot in the next available color so the Admin can immediately take that seat and play.
+        let basePlayers = room.players;
+        if (!botSlot && !requestedBotUserId && room.players.length < room.maxPlayers) {
+          const allowedColors = getAvailableColors(room.maxPlayers);
+          const usedColors = new Set(room.players.map((p) => p.color));
+          const nextColor = allowedColors.find((c) => !usedColors.has(c));
+          if (nextColor) {
+            const botIndex = room.players.filter((p) => p.isBot).length;
+            const spawnedBot = createBotSlot(nextColor, botIndex, room.botDifficulty === 'hard' ? 'hard' : 'medium');
+            botSlot = spawnedBot;
+            basePlayers = [...room.players, spawnedBot];
+          }
+        }
+
         if (!botSlot) {
-          sendToClient(ws, { type: 'error', message: 'Não existe nenhum Bot disponível nesta mesa para trocar de lugar.' });
+          sendToClient(ws, { type: 'error', message: 'Não existe nenhum Bot ou vaga disponível nesta mesa para trocar de lugar.' });
           return;
         }
 
@@ -3302,8 +3334,8 @@ async function startServer() {
           }
         }
 
-        const updatedPlayers = room.players.map((p) => {
-          if (p.color !== botSlot.color) return p;
+        const updatedPlayers = basePlayers.map((p) => {
+          if (p.color !== botSlot!.color) return p;
           return {
             ...p,
             userId: meta.userId,
@@ -3317,13 +3349,19 @@ async function startServer() {
           };
         });
 
+        const shouldAutoStart =
+          room.status === 'WAITING' &&
+          (updatedPlayers.length >= room.maxPlayers || (room.maxPlayers === 2 && updatedPlayers.length >= 2));
+
         const updatedRoom: Room = {
           ...room,
           players: updatedPlayers,
+          status: shouldAutoStart ? 'PLAYING' : room.status,
           boardState: {
             ...room.boardState,
+            currentTurnColor: shouldAutoStart ? updatedPlayers[0].color : room.boardState.currentTurnColor,
             isRolling: isBotsTurn && !room.boardState.hasRolled ? false : room.boardState.isRolling,
-            turnTimer: isBotsTurn ? TURN_SECONDS : room.boardState.turnTimer,
+            turnTimer: isBotsTurn || shouldAutoStart ? TURN_SECONDS : room.boardState.turnTimer,
             lastAction: `🛡️ Administrador (${adminDisplayName}) assumiu o lugar do ${botSlot.name}!`
           },
           chat: [
@@ -3344,10 +3382,21 @@ async function startServer() {
         sendToClient(ws, { type: 'room:joined', room: updatedRoom });
         broadcastRoomState(updatedRoom.id);
         broadcastRoomsList();
+        broadcastAdminOnlineUsers();
         return;
       }
 
       if (type === 'room:admin_release_to_bot') {
+        if (!meta.isAdmin && typeof msg.adminToken === 'string') {
+          const fallbackAdmin = verifySessionToken(msg.adminToken);
+          if (fallbackAdmin?.isAdmin) {
+            meta.isAdmin = true;
+            if (!meta.userId) {
+              meta.userId = fallbackAdmin.userId || 'admin_n';
+              meta.userName = 'Administrador N';
+            }
+          }
+        }
         if (!meta.userId || !meta.isAdmin) {
           sendToClient(ws, { type: 'error', message: 'Acesso restrito ao Administrador.' });
           return;

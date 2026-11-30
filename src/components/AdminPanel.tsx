@@ -45,6 +45,7 @@ import { resolvePlayerAvatar } from '../utils/avatarHelper';
 
 export const AdminPanel: React.FC = () => {
   const {
+    currentUser,
     rooms,
     transactions,
     supportTickets,
@@ -72,6 +73,8 @@ export const AdminPanel: React.FC = () => {
     updatePaymentSettings,
     platformConfig,
     updatePlatformConfig,
+    roomError,
+    clearRoomError,
     setActiveTab,
     logout
   } = useGame();
@@ -478,10 +481,19 @@ export const AdminPanel: React.FC = () => {
         </div>
       </div>
 
-      {adminActionError && (
-        <div className="p-3 rounded-xl bg-red-950/80 border border-red-500/60 text-xs text-red-200 font-bold flex items-center justify-between">
-          <span>{adminActionError}</span>
-          <button onClick={() => setAdminActionError(null)} className="text-red-300 hover:text-white px-2">✕</button>
+      {(adminActionError || roomError) && (
+        <div className="p-3 rounded-xl bg-red-950/80 border border-red-500/60 text-xs text-red-200 font-bold flex items-center justify-between gap-2">
+          <span>{adminActionError || roomError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setAdminActionError(null);
+              clearRoomError();
+            }}
+            className="text-red-300 hover:text-white px-2"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -641,6 +653,14 @@ export const AdminPanel: React.FC = () => {
                   const isBusy = busyActionId === `botdiff_${ou.userId}`;
                   const onlineRoom = ou.roomId ? rooms.find((r) => r.id === ou.roomId) : undefined;
                   const roomHasBot = Boolean(onlineRoom?.players.some((p) => p.isBot));
+                  const roomHasOpenSeat = Boolean(onlineRoom && onlineRoom.players.length < onlineRoom.maxPlayers);
+                  const adminAlreadyInRoom = Boolean(
+                    onlineRoom?.players.some((p) => p.adminControlled && p.userId === currentUser.id)
+                  );
+                  const canAdminPlay =
+                    !adminAlreadyInRoom &&
+                    (roomHasBot || roomHasOpenSeat) &&
+                    !onlineRoom?.players.some((p) => p.userId === currentUser.id && !p.isBot && !p.adminControlled);
                   return (
                     <div
                       key={ou.userId}
@@ -691,15 +711,15 @@ export const AdminPanel: React.FC = () => {
                               onClick={() => spectateRoomAsAdmin(ou.roomId!)}
                               className="text-[10px] font-bold text-white bg-neutral-800 hover:bg-neutral-700 px-2 py-0.5 rounded border border-neutral-700"
                             >
-                              Assistir
+                              {adminAlreadyInRoom ? 'Abrir Tabuleiro' : 'Assistir'}
                             </button>
-                            {roomHasBot && (
+                            {canAdminPlay && (
                               <button
                                 type="button"
                                 onClick={() => takeoverBotInRoom(ou.roomId!)}
                                 className="text-[10px] font-bold text-amber-200 bg-amber-600/25 hover:bg-amber-600/40 px-2 py-0.5 rounded border border-amber-500/60"
                               >
-                                Trocar c/ Bot
+                                {roomHasBot ? 'Trocar c/ Bot' : 'Entrar c/ Bot'}
                               </button>
                             )}
                           </div>
@@ -1454,14 +1474,15 @@ export const AdminPanel: React.FC = () => {
                           <Eye className="w-3.5 h-3.5 text-yellow-400" />
                           Assistir / Abrir Sala
                         </button>
-                        {room.players.some((p) => p.isBot) && (
+                        {(room.players.some((p) => p.isBot) || room.players.length < room.maxPlayers) &&
+                          !room.players.some((p) => p.userId === currentUser.id && !p.isBot) && (
                           <button
                             type="button"
                             onClick={() => takeoverBotInRoom(room.id)}
                             className="px-3 py-1.5 bg-amber-600/25 hover:bg-amber-600/40 text-amber-200 border border-amber-500/60 rounded-lg text-xs font-bold flex items-center gap-1"
                           >
                             <Bot className="w-3.5 h-3.5 text-amber-300" />
-                            Trocar c/ Bot (Jogar)
+                            {room.players.some((p) => p.isBot) ? 'Trocar c/ Bot (Jogar)' : 'Entrar c/ Bot (Jogar)'}
                           </button>
                         )}
                       </div>
