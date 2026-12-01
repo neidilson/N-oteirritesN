@@ -1121,6 +1121,135 @@ export const AdminPanel: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* CONFIRMED DEPOSITS ARCHIVE & EXPRESS VS IBAN TOTALS */}
+          {(() => {
+            const confirmedDeposits = allTransactions.filter(
+              (t) => (t.type === 'DEPOSIT' || t.type === 'THEME_UNLOCK') && (t.status === 'Confirmado' || t.status === 'Pago')
+            );
+            const totalExpressKz = confirmedDeposits
+              .filter((t) => t.currency === 'KZ' && t.method === 'MULTICAIXA_EXPRESS')
+              .reduce((acc, t) => acc + t.amount, 0);
+            const totalIbanKz = confirmedDeposits
+              .filter((t) => t.currency === 'KZ' && t.method === 'IBAN')
+              .reduce((acc, t) => acc + t.amount, 0);
+            const totalExpressUsdt = confirmedDeposits
+              .filter((t) => t.currency === 'USDT' && (t.method === 'BINANCE' || t.method === 'BYBIT'))
+              .reduce((acc, t) => acc + t.amount, 0);
+
+            return (
+              <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-neutral-800 pb-4">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <CreditCard className="w-5 h-5 text-emerald-400" />
+                      Registo de Depósitos Validados & Comprovativos por Jogador
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      Histórico completo de depósitos validados com totais discriminados por Multicaixa Express e Transferência IBAN.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold bg-emerald-950 text-emerald-300 border border-emerald-800 px-3 py-1.5 rounded-xl">
+                      {confirmedDeposits.length} Depósitos Validados
+                    </span>
+                  </div>
+                </div>
+
+                {/* Express vs IBAN Totals Breakdown Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                    <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                      Total Multicaixa Express (KZ)
+                    </span>
+                    <span className="text-xl font-black text-emerald-400 tabular-nums block">
+                      {totalExpressKz.toLocaleString('pt-AO')} Kz
+                    </span>
+                    <span className="text-[10px] text-neutral-500 block">
+                      {confirmedDeposits.filter((t) => t.currency === 'KZ' && t.method === 'MULTICAIXA_EXPRESS').length} depósitos validados
+                    </span>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                    <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                      Total Transferência IBAN (KZ)
+                    </span>
+                    <span className="text-xl font-black text-yellow-400 tabular-nums block">
+                      {totalIbanKz.toLocaleString('pt-AO')} Kz
+                    </span>
+                    <span className="text-[10px] text-neutral-500 block">
+                      {confirmedDeposits.filter((t) => t.currency === 'KZ' && t.method === 'IBAN').length} depósitos validados
+                    </span>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                    <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                      Total Crypto / USDT
+                    </span>
+                    <span className="text-xl font-black text-cyan-300 tabular-nums block">
+                      {totalExpressUsdt.toLocaleString('pt-AO')} USDT
+                    </span>
+                    <span className="text-[10px] text-neutral-500 block">
+                      {confirmedDeposits.filter((t) => t.currency === 'USDT').length} depósitos validados
+                    </span>
+                  </div>
+                </div>
+
+                {/* Confirmed Deposits Table */}
+                {confirmedDeposits.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-6 text-center">
+                    Ainda não existem depósitos validados registados no sistema.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto rounded-xl border border-neutral-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                        <tr>
+                          <th className="p-3">Data</th>
+                          <th className="p-3">Jogador</th>
+                          <th className="p-3">Método</th>
+                          <th className="p-3">Referência</th>
+                          <th className="p-3">Valor Creditado</th>
+                          <th className="p-3">Comprovativo</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-800/80">
+                        {confirmedDeposits.map((tx) => (
+                          <tr key={tx.id} className="hover:bg-neutral-950/50">
+                            <td className="p-3 text-neutral-400 whitespace-nowrap">{tx.createdAt}</td>
+                            <td className="p-3 font-bold text-white">{tx.userName}</td>
+                            <td className="p-3">
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-neutral-800 text-neutral-200">
+                                {tx.method}
+                              </span>
+                            </td>
+                            <td className="p-3 font-mono text-yellow-400">{tx.reference}</td>
+                            <td className="p-3 font-mono font-black text-emerald-400 tabular-nums">
+                              +{tx.amount.toLocaleString('pt-AO')} {tx.currency}
+                            </td>
+                            <td className="p-3">
+                              {tx.proofUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedProofTx(tx)}
+                                  className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-yellow-400 font-bold rounded-lg flex items-center gap-1 text-[11px]"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Ver Ficheiro
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-neutral-500 italic">Sem ficheiro</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 
