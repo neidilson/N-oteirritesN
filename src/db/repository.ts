@@ -6,6 +6,8 @@ import { Pool, PoolClient } from 'pg';
 import type {
   AdminOverview,
   AdminPlayerSummary,
+  AdminSmsKind,
+  AdminSmsMessage,
   AppNotification,
   BoardThemeId,
   BotDifficulty,
@@ -286,6 +288,7 @@ class DatabaseRepository {
   private memJetBets = new Map<string, StoredJetBet>();
   private memTickets: SupportTicket[] = [];
   private memNotifications: AppNotification[] = [];
+  private memSmsMessages: AdminSmsMessage[] = [];
   private memPushSubscriptions: PushSubscriptionRecord[] = [];
   private memPlatformConfig: PlatformConfig = DEFAULT_PLATFORM_CONFIG;
   private memPaymentSettings: PaymentSettings = DEFAULT_PAYMENT_SETTINGS;
@@ -501,6 +504,7 @@ class DatabaseRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_loss_limit_kz NUMERIC(18, 2);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS self_excluded_until TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_difficulty TEXT NOT NULL DEFAULT 'medium';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_enabled BOOLEAN NOT NULL DEFAULT false;
       ALTER TABLE match_history ADD COLUMN IF NOT EXISTS game_type TEXT NOT NULL DEFAULT 'ludo';
       ALTER TABLE transactions ADD COLUMN IF NOT EXISTS used_bonus_kz NUMERIC(18, 2) NOT NULL DEFAULT 0;
 
@@ -540,6 +544,23 @@ class DatabaseRepository {
 
       CREATE INDEX IF NOT EXISTS idx_jet_bets_round ON palanca_jet_bets(round_id, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_jet_bets_user_created ON palanca_jet_bets(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS admin_sms_messages (
+        id TEXT PRIMARY KEY,
+        player_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        player_name TEXT NOT NULL,
+        sender_role TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        text TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'sms',
+        prize_amount NUMERIC(18, 4),
+        prize_currency TEXT,
+        read_by_player BOOLEAN NOT NULL DEFAULT false,
+        read_by_admin BOOLEAN NOT NULL DEFAULT false,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_admin_sms_player_created ON admin_sms_messages(player_id, created_at ASC);
     `);
   }
 
@@ -618,6 +639,7 @@ class DatabaseRepository {
       isIdentityVerified: Boolean(row.is_identity_verified ?? true),
       isAgeVerified: Boolean(row.is_age_verified ?? true),
       isSuspended: Boolean(row.is_suspended ?? false),
+      withdrawEnabled: Boolean(row.withdraw_enabled ?? false),
       botDifficulty: row.bot_difficulty === 'hard' ? 'hard' : 'medium',
       createdAt: formatDatePtAo(row.created_at as string | Date)
     };
@@ -656,6 +678,31 @@ class DatabaseRepository {
       type: (row.type as NotificationType) || 'system',
       read: Boolean(row.is_read),
       createdAt: formatDatePtAo(row.created_at as string | Date)
+    };
+  }
+
+  private mapSmsRow(row: Record<string, unknown>): AdminSmsMessage {
+    const rawCreated = row.created_at ? new Date(row.created_at as string | Date) : new Date();
+    return {
+      id: String(row.id),
+      playerId: String(row.player_id),
+      playerName: String(row.player_name || 'Jogador'),
+      senderRole: row.sender_role === 'admin' ? 'admin' : 'player',
+      senderName: String(row.sender_name || (row.sender_role === 'admin' ? 'Administrador N' : 'Jogador')),
+      text: String(row.text || ''),
+      kind: (row.kind === 'prize' || row.kind === 'broadcast' ? row.kind : 'sms') as AdminSmsKind,
+      prizeAmount:
+        row.prize_amount !== null && row.prize_amount !== undefined
+          ? Number(row.prize_amount)
+          : undefined,
+      prizeCurrency:
+        row.prize_currency === 'USDT' || row.prize_currency === 'KZ'
+          ? (row.prize_currency as Currency)
+          : undefined,
+      readByPlayer: Boolean(row.read_by_player),
+      readByAdmin: Boolean(row.read_by_admin),
+      createdAt: formatDatePtAo(rawCreated),
+      createdAtIso: rawCreated.toISOString()
     };
   }
 
@@ -838,6 +885,7 @@ class DatabaseRepository {
         isIdentityVerified: true,
         isAgeVerified: true,
         isSuspended: false,
+        withdrawEnabled: false,
         botDifficulty: 'medium',
         createdAt: nowStr
       };
@@ -1134,12 +1182,14 @@ class DatabaseRepository {
         }
         u.kzBalance = Number((u.kzBalance - amount).toFixed(2));
         u.kzReserved = Number((u.kzReserved + amount).toFixed(2));
+        u.withdrawEnabled = false;
       } else {
         if (u.usdtBalance < amount) {
           return { ok: false, error: 'Saldo em USDT insuficiente para realizar este levantamento.' };
         }
         u.usdtBalance = Number((u.usdtBalance - amount).toFixed(4));
         u.usdtReserved = Number((u.usdtReserved + amount).toFixed(4));
+        u.withdrawEnabled = false;
       }
       const tx: Transaction = {
         id: txId,
@@ -1178,8 +1228,8 @@ class DatabaseRepository {
 
       const updateQuery =
         params.currency === 'KZ'
-          ? `UPDATE users SET kz_balance = kz_balance - $2, kz_reserved = kz_reserved + $2, updated_at = NOW() WHERE id = $1 RETURNING *`
-          : `UPDATE users SET usdt_balance = usdt_balance - $2, usdt_reserved = usdt_reserved + $2, updated_at = NOW() WHERE id = $1 RETURNING *`;
+          ? `UPDATE users SET kz_balance = kz_balance - $2, kz_reserved = kz_reserved + $2, withdraw_enabled = false, updated_at = NOW() WHERE id = $1 RETURNING *`
+          : `UPDATE users SET usdt_balance = usdt_balance - $2, usdt_reserved = usdt_reserved + $2, withdraw_enabled = false, updated_at = NOW() WHERE id = $1 RETURNING *`;
 
       const updatedUserRes = await client.query(updateQuery, [params.userId, amount]);
 
@@ -2113,6 +2163,170 @@ class DatabaseRepository {
     return res.rows[0] ? this.mapUserRow(res.rows[0]) : null;
   }
 
+  async adminSetUserWithdrawAccess(params: {
+    userId: string;
+    enabled: boolean;
+    amount?: number;
+    currency?: Currency;
+    reason?: string;
+    grantedBy?: string;
+  }): Promise<
+    | { ok: true; user: User; transaction: Transaction | null; notification: AppNotification | null }
+    | { ok: false; error: string }
+  > {
+    const currency: Currency = params.currency === 'USDT' ? 'USDT' : 'KZ';
+    const rawAmount = Number(params.amount || 0);
+    const hasCredit = params.enabled && Number.isFinite(rawAmount) && rawAmount > 0;
+    const creditAmount = hasCredit
+      ? currency === 'KZ'
+        ? Math.round(rawAmount)
+        : Number(rawAmount.toFixed(4))
+      : 0;
+
+    if (hasCredit && currency === 'KZ' && creditAmount > 5_000_000) {
+      return { ok: false, error: 'Valor máximo permitido é 5.000.000 Kz.' };
+    }
+    if (hasCredit && currency === 'USDT' && creditAmount > 5_000) {
+      return { ok: false, error: 'Valor máximo permitido é 5.000 USDT.' };
+    }
+
+    const grantedBy = (params.grantedBy || 'Administrador N').trim().slice(0, 100);
+    const cleanReason =
+      (params.reason || '').trim().slice(0, 200) || 'Saque liberado pela administração';
+    const nowStr = formatDatePtAo(new Date());
+
+    if (!this.pool) {
+      const u = this.memUsers.get(params.userId);
+      if (!u) return { ok: false, error: 'Utilizador não encontrado.' };
+      if (u.isSuspended && params.enabled) {
+        return { ok: false, error: 'Não é possível enviar saque para um utilizador suspenso.' };
+      }
+
+      u.withdrawEnabled = Boolean(params.enabled);
+      let tx: Transaction | null = null;
+      let notif: AppNotification | null = null;
+
+      if (hasCredit) {
+        if (currency === 'KZ') {
+          u.kzBalance = Number((u.kzBalance + creditAmount).toFixed(2));
+        } else {
+          u.usdtBalance = Number((u.usdtBalance + creditAmount).toFixed(4));
+        }
+        tx = {
+          id: `tx_saq_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          userId: u.id,
+          userName: u.name,
+          type: 'bonus',
+          currency,
+          amount: creditAmount,
+          fee: 0,
+          status: 'Confirmado',
+          method: 'MULTICAIXA_EXPRESS',
+          reference: `SAQ-${Date.now().toString().slice(-6)}`,
+          notes: `${cleanReason} (Por: ${grantedBy})`,
+          reason: cleanReason,
+          grantedBy,
+          createdAt: nowStr,
+          updatedAt: nowStr
+        };
+        this.memTransactions.unshift(tx);
+      }
+
+      if (params.enabled) {
+        const formattedVal = hasCredit
+          ? `${creditAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`
+          : '';
+        notif = {
+          id: `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          userId: u.id,
+          title: 'Saque Disponível!',
+          body: hasCredit
+            ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque na sua tela.`
+            : 'O Administrador liberou o botão de Saque na sua tela para levantar os seus ganhos.',
+          type: 'bonus',
+          read: false,
+          createdAt: nowStr
+        };
+        this.memNotifications.unshift(notif);
+      }
+
+      return { ok: true, user: this.sanitizeUser(u), transaction: tx, notification: notif };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const userRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [
+        params.userId
+      ]);
+      const row = userRes.rows[0];
+      if (!row) return { ok: false, error: 'Utilizador não encontrado.' };
+      if (row.is_suspended && params.enabled) {
+        return { ok: false, error: 'Não é possível enviar saque para um utilizador suspenso.' };
+      }
+
+      let uUpd;
+      if (hasCredit) {
+        const balCol = currency === 'USDT' ? 'usdt_balance' : 'kz_balance';
+        uUpd = await client.query(
+          `UPDATE users SET ${balCol} = ${balCol} + $2, withdraw_enabled = true, updated_at = NOW() WHERE id = $1 RETURNING *`,
+          [params.userId, creditAmount]
+        );
+      } else {
+        uUpd = await client.query(
+          `UPDATE users SET withdraw_enabled = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+          [params.userId, Boolean(params.enabled)]
+        );
+      }
+
+      let tx: Transaction | null = null;
+      if (hasCredit) {
+        const txId = `tx_saq_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+        const txIns = await client.query(
+          `INSERT INTO transactions (
+            id, user_id, user_name, type, currency, amount, fee, status, method, reference, notes, reason, granted_by
+          ) VALUES ($1, $2, $3, 'bonus', $4, $5, 0, 'Confirmado', 'MULTICAIXA_EXPRESS', $6, $7, $8, $9)
+          RETURNING *`,
+          [
+            txId,
+            params.userId,
+            String(row.name),
+            currency,
+            creditAmount,
+            `SAQ-${Date.now().toString().slice(-6)}`,
+            `${cleanReason} (Por: ${grantedBy})`,
+            cleanReason,
+            grantedBy
+          ]
+        );
+        tx = this.mapTransactionRow(txIns.rows[0]);
+      }
+
+      let notif: AppNotification | null = null;
+      if (params.enabled) {
+        const notifId = `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+        const formattedVal = hasCredit
+          ? `${creditAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`
+          : '';
+        const body = hasCredit
+          ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque na sua tela.`
+          : 'O Administrador liberou o botão de Saque na sua tela para levantar os seus ganhos.';
+        const notifIns = await client.query(
+          `INSERT INTO notifications (id, user_id, title, body, type, is_read)
+           VALUES ($1, $2, 'Saque Disponível!', $3, 'bonus', false)
+           RETURNING *`,
+          [notifId, params.userId, body]
+        );
+        notif = this.mapNotificationRow(notifIns.rows[0]);
+      }
+
+      return {
+        ok: true,
+        user: this.mapUserRow(uUpd.rows[0]),
+        transaction: tx,
+        notification: notif
+      };
+    });
+  }
+
   // ---------- Admin Bonus Grant (Atomic SQL Transaction) ----------
 
   async adminGrantBonus(params: {
@@ -2327,6 +2541,155 @@ class DatabaseRepository {
     return this.getUserNotifications(userId);
   }
 
+  // ---------- Floating Admin SMS & Player Chat ----------
+
+  async getPlayerSmsMessages(playerId: string): Promise<AdminSmsMessage[]> {
+    if (!playerId) return [];
+    if (!this.pool) {
+      return this.memSmsMessages.filter((m) => m.playerId === playerId).slice(-100);
+    }
+    const res = await this.pool.query(
+      `SELECT * FROM (
+         SELECT * FROM admin_sms_messages
+         WHERE player_id = $1
+         ORDER BY created_at DESC
+         LIMIT 100
+       ) sub ORDER BY created_at ASC`,
+      [playerId]
+    );
+    return res.rows.map((r) => this.mapSmsRow(r));
+  }
+
+  async getAllSmsMessagesForAdmin(): Promise<AdminSmsMessage[]> {
+    if (!this.pool) {
+      return this.memSmsMessages.slice(-400);
+    }
+    const res = await this.pool.query(
+      `SELECT * FROM (
+         SELECT * FROM admin_sms_messages
+         ORDER BY created_at DESC
+         LIMIT 400
+       ) sub ORDER BY created_at ASC`
+    );
+    return res.rows.map((r) => this.mapSmsRow(r));
+  }
+
+  async getAllActivePlayerIds(): Promise<string[]> {
+    if (!this.pool) {
+      return Array.from(this.memUsers.values())
+        .filter((u) => !u.isSuspended)
+        .map((u) => u.id);
+    }
+    const res = await this.pool.query(`SELECT id FROM users WHERE is_suspended = false LIMIT 500`);
+    return res.rows.map((r) => String(r.id));
+  }
+
+  async createSmsMessage(params: {
+    playerId: string;
+    senderRole: 'admin' | 'player';
+    senderName: string;
+    text: string;
+    kind?: AdminSmsKind;
+    prizeAmount?: number;
+    prizeCurrency?: Currency;
+  }): Promise<{ ok: true; message: AdminSmsMessage } | { ok: false; error: string }> {
+    const cleanText = String(params.text || '').trim().slice(0, 500);
+    if (!cleanText) {
+      return { ok: false, error: 'Escreva uma mensagem SMS válida.' };
+    }
+    const user = await this.getUserById(params.playerId);
+    if (!user) {
+      return { ok: false, error: 'Jogador não encontrado.' };
+    }
+
+    const id = `sms_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const kind: AdminSmsKind =
+      params.kind === 'prize' || params.kind === 'broadcast' ? params.kind : 'sms';
+    const cleanSender = String(params.senderName || '').trim().slice(0, 80) ||
+      (params.senderRole === 'admin' ? 'Administrador N' : user.name);
+    const readByPlayer = params.senderRole === 'player';
+    const readByAdmin = params.senderRole === 'admin';
+    const now = new Date();
+
+    if (!this.pool) {
+      const msg: AdminSmsMessage = {
+        id,
+        playerId: user.id,
+        playerName: user.name,
+        senderRole: params.senderRole,
+        senderName: cleanSender,
+        text: cleanText,
+        kind,
+        prizeAmount: params.prizeAmount,
+        prizeCurrency: params.prizeCurrency,
+        readByPlayer,
+        readByAdmin,
+        createdAt: formatDatePtAo(now),
+        createdAtIso: now.toISOString()
+      };
+      this.memSmsMessages.push(msg);
+      if (this.memSmsMessages.length > 1000) {
+        this.memSmsMessages = this.memSmsMessages.slice(-1000);
+      }
+      return { ok: true, message: msg };
+    }
+
+    const res = await this.pool.query(
+      `INSERT INTO admin_sms_messages (
+         id, player_id, player_name, sender_role, sender_name, text, kind,
+         prize_amount, prize_currency, read_by_player, read_by_admin
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING *`,
+      [
+        id,
+        user.id,
+        user.name,
+        params.senderRole,
+        cleanSender,
+        cleanText,
+        kind,
+        params.prizeAmount ?? null,
+        params.prizeCurrency ?? null,
+        readByPlayer,
+        readByAdmin
+      ]
+    );
+    return { ok: true, message: this.mapSmsRow(res.rows[0]) };
+  }
+
+  async markSmsReadByPlayer(playerId: string): Promise<AdminSmsMessage[]> {
+    if (!playerId) return [];
+    if (!this.pool) {
+      for (const m of this.memSmsMessages) {
+        if (m.playerId === playerId && !m.readByPlayer) {
+          m.readByPlayer = true;
+        }
+      }
+      return this.getPlayerSmsMessages(playerId);
+    }
+    await this.pool.query(
+      `UPDATE admin_sms_messages SET read_by_player = true WHERE player_id = $1 AND read_by_player = false`,
+      [playerId]
+    );
+    return this.getPlayerSmsMessages(playerId);
+  }
+
+  async markSmsReadByAdmin(playerId: string): Promise<void> {
+    if (!playerId) return;
+    if (!this.pool) {
+      for (const m of this.memSmsMessages) {
+        if (m.playerId === playerId && !m.readByAdmin) {
+          m.readByAdmin = true;
+        }
+      }
+      return;
+    }
+    await this.pool.query(
+      `UPDATE admin_sms_messages SET read_by_admin = true WHERE player_id = $1 AND read_by_admin = false`,
+      [playerId]
+    );
+  }
+
   async savePushSubscription(params: {
     userId: string;
     endpoint: string;
@@ -2456,6 +2819,7 @@ class DatabaseRepository {
         wins: u.wins,
         losses: u.losses,
         isSuspended: u.isSuspended,
+        withdrawEnabled: Boolean(u.withdrawEnabled),
         botDifficulty: u.botDifficulty === 'hard' ? 'hard' : 'medium',
         createdAt: u.createdAt
       }));
@@ -2544,14 +2908,15 @@ class DatabaseRepository {
         players,
         transactions: this.memTransactions.slice(0, 200),
         supportTickets: this.memTickets.slice(0, 100),
-        matchHistory: this.memMatches.slice(0, 100)
+        matchHistory: this.memMatches.slice(0, 100),
+        smsMessages: this.memSmsMessages.slice(-400)
       };
     }
 
-    const [usersRes, txRes, matchRes, tickRes, aggRes, jetAggRes, jetRoundsRes, biggestWinsRes] =
+    const [usersRes, txRes, matchRes, tickRes, aggRes, jetAggRes, jetRoundsRes, biggestWinsRes, smsRes] =
       await Promise.all([
         this.pool.query(
-          `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance, matches_played, wins, losses, is_suspended, bot_difficulty, created_at
+          `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance, matches_played, wins, losses, is_suspended, withdraw_enabled, bot_difficulty, created_at
            FROM users ORDER BY created_at DESC LIMIT 200`
         ),
         this.pool.query(`SELECT * FROM transactions ORDER BY created_at DESC LIMIT 200`),
@@ -2589,7 +2954,14 @@ class DatabaseRepository {
           WHERE is_demo = false AND status = 'CASHED_OUT' AND payout > 0
           ORDER BY payout DESC
           LIMIT 10
-        `)
+        `),
+        this.pool.query(
+          `SELECT * FROM (
+             SELECT * FROM admin_sms_messages
+             ORDER BY created_at DESC
+             LIMIT 400
+           ) sub ORDER BY created_at ASC`
+        )
       ]);
 
     const agg = aggRes.rows[0] || {};
@@ -2637,6 +3009,7 @@ class DatabaseRepository {
       wins: Number(r.wins ?? 0),
       losses: Number(r.losses ?? 0),
       isSuspended: Boolean(r.is_suspended),
+      withdrawEnabled: Boolean(r.withdraw_enabled ?? false),
       botDifficulty: r.bot_difficulty === 'hard' ? 'hard' : 'medium',
       createdAt: formatDatePtAo(r.created_at as string | Date)
     }));
@@ -2653,7 +3026,8 @@ class DatabaseRepository {
       players,
       transactions: txRes.rows.map((r) => this.mapTransactionRow(r)),
       supportTickets: tickRes.rows.map((r) => this.mapTicketRow(r)),
-      matchHistory: matchRes.rows.map((r) => this.mapMatchRow(r))
+      matchHistory: matchRes.rows.map((r) => this.mapMatchRow(r)),
+      smsMessages: smsRes.rows.map((r) => this.mapSmsRow(r))
     };
   }
 

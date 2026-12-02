@@ -29,14 +29,20 @@ import {
   Gift,
   Plane,
   Bot,
-  Flame
+  Flame,
+  MessageSquareText,
+  Send,
+  Megaphone,
+  CheckCheck,
+  Banknote
 } from 'lucide-react';
 import {
   Transaction,
   BoardThemeId,
   ThemePriceConfig,
   Currency,
-  PalancaJetConfig
+  PalancaJetConfig,
+  AdminPlayerSummary
 } from '../types';
 import { COLOR_HEX } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
@@ -61,6 +67,7 @@ export const AdminPanel: React.FC = () => {
     adminReplySupport,
     adminToggleUserSuspension,
     adminSetUserBotDifficulty,
+    adminSendWithdrawToPlayer,
     spectateRoomAsAdmin,
     takeoverBotInRoom,
     addBotToRoom,
@@ -76,10 +83,18 @@ export const AdminPanel: React.FC = () => {
     roomError,
     clearRoomError,
     setActiveTab,
-    logout
+    logout,
+    adminSmsMessages,
+    unreadAdminSmsCount,
+    adminSendSms,
+    adminAwardPrizeSms,
+    adminMarkSmsRead,
+    smsSelectedAdminPlayerId,
+    setSmsSelectedAdminPlayerId,
+    setSmsDrawerOpen
   } = useGame();
 
-  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'bonus' | 'treasury' | 'rooms' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
+  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'bonus' | 'sms' | 'treasury' | 'rooms' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
   const [searchTerm, setSearchTerm] = useState('');
   const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [adminReplyText, setAdminReplyText] = useState('');
@@ -88,6 +103,37 @@ export const AdminPanel: React.FC = () => {
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [adminActionError, setAdminActionError] = useState<string | null>(null);
   const [isRefreshingOverview, setIsRefreshingOverview] = useState(false);
+
+  // SMS & Prize Chat tab state
+  const [smsSearchTerm, setSmsSearchTerm] = useState('');
+  const [smsDraftText, setSmsDraftText] = useState('');
+  const [smsPrizeOpen, setSmsPrizeOpen] = useState(false);
+  const [smsPrizeCurrency, setSmsPrizeCurrency] = useState<Currency>('KZ');
+  const [smsPrizeAmount, setSmsPrizeAmount] = useState<number>(2500);
+  const [smsPrizeReason, setSmsPrizeReason] = useState('');
+  const [smsFeedback, setSmsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Per-player Withdraw ("Enviar Saque") modal state
+  const [withdrawTargetPlayer, setWithdrawTargetPlayer] = useState<Pick<
+    AdminPlayerSummary,
+    'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled'
+  > | null>(null);
+  const [withdrawSendWithCredit, setWithdrawSendWithCredit] = useState(false);
+  const [withdrawSendCurrency, setWithdrawSendCurrency] = useState<Currency>('KZ');
+  const [withdrawSendAmount, setWithdrawSendAmount] = useState<number>(5000);
+  const [withdrawSendReason, setWithdrawSendReason] = useState('');
+  const [withdrawModalFeedback, setWithdrawModalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const openWithdrawAccessModal = (
+    player: Pick<AdminPlayerSummary, 'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled'>
+  ) => {
+    setWithdrawTargetPlayer(player);
+    setWithdrawSendWithCredit(false);
+    setWithdrawSendCurrency(player.usdtBalance > 0 && player.kzBalance <= 0 ? 'USDT' : 'KZ');
+    setWithdrawSendAmount(player.usdtBalance > 0 && player.kzBalance <= 0 ? 10 : 5000);
+    setWithdrawSendReason('');
+    setWithdrawModalFeedback(null);
+  };
 
   // Bonus form state
   const [bonusUserId, setBonusUserId] = useState<string>('');
@@ -287,6 +333,15 @@ export const AdminPanel: React.FC = () => {
     setIsRefreshingOverview(true);
     await refreshAdminOverview();
     setIsRefreshingOverview(false);
+  };
+
+  const openPlayerSms = (playerId: string) => {
+    setSmsSelectedAdminPlayerId(playerId);
+    setAdminTab('sms');
+    setSmsFeedback(null);
+    if (playerId !== '__ONLINE__' && playerId !== '__ALL__') {
+      void adminMarkSmsRead(playerId);
+    }
   };
 
   const handleExportCsv = () => {
@@ -504,6 +559,7 @@ export const AdminPanel: React.FC = () => {
           { id: 'players', label: `B. Gestão Jogadores (${totalUsers})`, icon: Users },
           { id: 'finances', label: `C. Validações (${pendingDeposits.length + pendingWithdrawals.length})`, icon: DollarSign },
           { id: 'bonus', label: `🎁 Conceder Bónus (${grantedBonuses.length})`, icon: Gift },
+          { id: 'sms', label: `💬 SMS & Prémios${unreadAdminSmsCount > 0 ? ` (${unreadAdminSmsCount})` : ''}`, icon: MessageSquareText },
           { id: 'treasury', label: 'D. Tesouraria (Banca N)', icon: FileText },
           { id: 'rooms', label: `E. Mesas & Bots (${rooms.length})`, icon: Swords },
           { id: 'support', label: `F. Mensagens Suporte (${allTickets.length})`, icon: MessageSquare },
@@ -733,6 +789,31 @@ export const AdminPanel: React.FC = () => {
                           <div className="inline-flex items-center gap-1 shrink-0">
                             <button
                               type="button"
+                              onClick={() => openWithdrawAccessModal(playerSummary)}
+                              className={`px-2 py-0.5 rounded text-[9px] font-black border flex items-center gap-1 ${
+                                playerSummary.withdrawEnabled
+                                  ? 'bg-emerald-500 text-black border-emerald-300'
+                                  : 'bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border-emerald-500/50'
+                              }`}
+                              title={
+                                playerSummary.withdrawEnabled
+                                  ? 'Botão de Saque ativo para este jogador (clique para gerir)'
+                                  : 'Enviar botão de Saque para este jogador'
+                              }
+                            >
+                              <Banknote className="w-2.5 h-2.5" />
+                              {playerSummary.withdrawEnabled ? 'Saque Ativo ✓' : 'Enviar Saque'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openPlayerSms(ou.userId)}
+                              className="px-2 py-0.5 rounded text-[9px] font-black border bg-yellow-500/20 border-yellow-500/50 text-yellow-200 hover:bg-yellow-500/35"
+                              title="Enviar SMS ou Premiar este jogador"
+                            >
+                              SMS / Premiar
+                            </button>
+                            <button
+                              type="button"
                               disabled={isBusy}
                               onClick={async () => {
                                 setAdminActionError(null);
@@ -929,31 +1010,59 @@ export const AdminPanel: React.FC = () => {
                           )}
                         </td>
                         <td className="p-3">
-                          <button
-                            disabled={busyActionId === `suspend_${player.id}`}
-                            onClick={async () => {
-                              setAdminActionError(null);
-                              setBusyActionId(`suspend_${player.id}`);
-                              const res = await adminToggleUserSuspension(player.id);
-                              setBusyActionId(null);
-                              if (!res.ok) setAdminActionError(res.error || 'Erro ao atualizar estado do jogador.');
-                            }}
-                            className={`px-3 py-1 rounded text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 ${
-                              player.isSuspended
-                                ? 'bg-emerald-700 text-white hover:bg-emerald-600'
-                                : 'bg-red-700 text-white hover:bg-red-600'
-                            }`}
-                          >
-                            {player.isSuspended ? (
-                              <>
-                                <Unlock className="w-3 h-3" /> Reativar
-                              </>
-                            ) : (
-                              <>
-                                <Lock className="w-3 h-3" /> Suspender
-                              </>
-                            )}
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openWithdrawAccessModal(player)}
+                              className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1 border ${
+                                player.withdrawEnabled
+                                  ? 'bg-emerald-500 text-black border-emerald-300 hover:brightness-110'
+                                  : 'bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border-emerald-500/50'
+                              }`}
+                              title={
+                                player.withdrawEnabled
+                                  ? 'Botão de Saque ativo para este jogador (clique para gerir)'
+                                  : 'Enviar botão de Saque para este jogador'
+                              }
+                            >
+                              <Banknote className="w-3 h-3" />
+                              {player.withdrawEnabled ? 'Saque Ativo ✓' : 'Enviar Saque'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openPlayerSms(player.id)}
+                              className="px-2.5 py-1 rounded text-[11px] font-bold bg-yellow-500/20 hover:bg-yellow-500/35 text-yellow-200 border border-yellow-500/50 flex items-center gap-1"
+                              title="Enviar SMS ou Premiar este jogador"
+                            >
+                              <MessageSquareText className="w-3 h-3" />
+                              SMS
+                            </button>
+                            <button
+                              disabled={busyActionId === `suspend_${player.id}`}
+                              onClick={async () => {
+                                setAdminActionError(null);
+                                setBusyActionId(`suspend_${player.id}`);
+                                const res = await adminToggleUserSuspension(player.id);
+                                setBusyActionId(null);
+                                if (!res.ok) setAdminActionError(res.error || 'Erro ao atualizar estado do jogador.');
+                              }}
+                              className={`px-3 py-1 rounded text-[11px] font-bold flex items-center gap-1 disabled:opacity-50 ${
+                                player.isSuspended
+                                  ? 'bg-emerald-700 text-white hover:bg-emerald-600'
+                                  : 'bg-red-700 text-white hover:bg-red-600'
+                              }`}
+                            >
+                              {player.isSuspended ? (
+                                <>
+                                  <Unlock className="w-3 h-3" /> Reativar
+                                </>
+                              ) : (
+                                <>
+                                  <Lock className="w-3 h-3" /> Suspender
+                                </>
+                              )}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1062,30 +1171,43 @@ export const AdminPanel: React.FC = () => {
 
           {/* Pending Withdrawals Section */}
           <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
-            <h3 className="text-base font-bold text-white">Solicitações de Levantamento (Minhas Retiradas)</h3>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  Solicitações de Saque / Levantamento para Validação ({pendingWithdrawals.length})
+                </h3>
+                <p className="text-xs text-neutral-400 mt-0.5">
+                  Confira os dados bancários informados pelo jogador antes de validar e liquidar o pagamento.
+                </p>
+              </div>
+            </div>
             {pendingWithdrawals.length === 0 ? (
-              <p className="text-xs text-neutral-500 py-4 text-center">Nenhum levantamento pendente de processamento.</p>
+              <p className="text-xs text-neutral-500 py-4 text-center">Nenhum pedido de saque pendente de validação.</p>
             ) : (
               <div className="space-y-3">
                 {pendingWithdrawals.map((tx) => {
                   const busy = busyActionId === tx.id;
                   return (
-                    <div key={tx.id} className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                      <div>
-                        <div className="flex items-center gap-2">
+                    <div key={tx.id} className="p-4 rounded-xl bg-neutral-950 border border-yellow-500/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-bold text-white text-sm">{tx.userName}</span>
-                          <span className="text-[10px] bg-neutral-800 text-neutral-400 px-2 py-0.5 rounded font-mono">
+                          <span className="text-[10px] bg-neutral-800 text-yellow-400 px-2 py-0.5 rounded font-mono">
                             {tx.reference}
                           </span>
+                          <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-700/60 px-2 py-0.5 rounded font-bold">
+                            {tx.method}
+                          </span>
+                          <span className="text-[10px] text-neutral-500">{tx.createdAt}</span>
                         </div>
-                        <div className="flex items-center gap-3 text-xs text-neutral-400 mt-1">
-                          <span>Valor: <b className="text-red-400">{tx.amount.toLocaleString('pt-AO')} {tx.currency}</b></span>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-400">
+                          <span>Valor do Saque: <b className="text-emerald-400">{tx.amount.toLocaleString('pt-AO')} {tx.currency}</b></span>
                           <span>·</span>
-                          <span className="text-white">{tx.notes}</span>
+                          <span className="text-white font-medium break-words">{tx.notes}</span>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 shrink-0">
                         <button
                           disabled={busy}
                           onClick={async () => {
@@ -1093,12 +1215,12 @@ export const AdminPanel: React.FC = () => {
                             setBusyActionId(tx.id);
                             const res = await adminApproveWithdrawal(tx.id);
                             setBusyActionId(null);
-                            if (!res.ok) setAdminActionError(res.error || 'Erro ao aprovar levantamento.');
+                            if (!res.ok) setAdminActionError(res.error || 'Erro ao validar saque.');
                           }}
                           className="px-4 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-500 flex items-center gap-1 disabled:opacity-50"
                         >
                           <CheckCircle className="w-3.5 h-3.5" />
-                          Confirmar Pagamento
+                          Validar Saque
                         </button>
                         <button
                           disabled={busy}
@@ -1107,7 +1229,7 @@ export const AdminPanel: React.FC = () => {
                             setBusyActionId(tx.id);
                             const res = await adminRejectWithdrawal(tx.id);
                             setBusyActionId(null);
-                            if (!res.ok) setAdminActionError(res.error || 'Erro ao rejeitar levantamento.');
+                            if (!res.ok) setAdminActionError(res.error || 'Erro ao rejeitar saque.');
                           }}
                           className="px-3 py-1.5 bg-red-700 text-white rounded-lg text-xs font-bold hover:bg-red-600 flex items-center gap-1 disabled:opacity-50"
                         >
@@ -1879,6 +2001,459 @@ export const AdminPanel: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* SMS FLUTUANTE & PRÉMIOS DIRETOS */}
+      {adminTab === 'sms' && (() => {
+        const activeTarget = smsSelectedAdminPlayerId || allPlayers[0]?.id || '__ONLINE__';
+        const q = smsSearchTerm.trim().toLowerCase();
+
+        const unreadByPlayer = new Map<string, number>();
+        const lastMsgByPlayer = new Map<string, (typeof adminSmsMessages)[number]>();
+        for (const m of adminSmsMessages) {
+          if (m.senderRole === 'player' && !m.readByAdmin) {
+            unreadByPlayer.set(m.playerId, (unreadByPlayer.get(m.playerId) || 0) + 1);
+          }
+          lastMsgByPlayer.set(m.playerId, m);
+        }
+
+        const sortedPlayers = [...allPlayers]
+          .filter((p) => {
+            if (!q) return true;
+            return p.name.toLowerCase().includes(q) || p.phone.toLowerCase().includes(q);
+          })
+          .sort((a, b) => {
+            const ua = unreadByPlayer.get(a.id) || 0;
+            const ub = unreadByPlayer.get(b.id) || 0;
+            if (ub !== ua) return ub - ua;
+            const oa = onlinePresenceByUserId.has(a.id);
+            const ob = onlinePresenceByUserId.has(b.id);
+            if (oa !== ob) return oa ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+
+        const selectedTargetPlayer =
+          activeTarget !== '__ONLINE__' && activeTarget !== '__ALL__'
+            ? allPlayers.find((p) => p.id === activeTarget) || null
+            : null;
+
+        const threadMessages =
+          activeTarget === '__ONLINE__' || activeTarget === '__ALL__'
+            ? (() => {
+                const seen = new Set<string>();
+                return adminSmsMessages
+                  .filter((m) => m.kind === 'broadcast')
+                  .filter((m) => {
+                    const key = `${m.text}|${m.createdAt}`;
+                    if (seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                  })
+                  .slice(-40);
+              })()
+            : adminSmsMessages.filter((m) => m.playerId === activeTarget);
+
+        const onlineNonAdminCount = onlineUsers.filter((u) => !u.isAdmin).length;
+
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 rounded-2xl bg-neutral-900 border border-yellow-500/30 overflow-hidden min-h-[580px]">
+            {/* Left Sidebar: Broadcasts & Player Threads */}
+            <div className="md:col-span-4 border-r border-neutral-800 bg-neutral-950 p-3 flex flex-col gap-2.5 max-h-[620px]">
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-black text-yellow-400 uppercase tracking-wider block px-1">
+                  Canais SMS & Prémios
+                </span>
+                <button
+                  type="button"
+                  onClick={() => openPlayerSms('__ONLINE__')}
+                  className={`w-full text-left p-2.5 rounded-xl border text-xs font-bold flex items-center justify-between transition-all ${
+                    activeTarget === '__ONLINE__'
+                      ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
+                      : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:border-neutral-700'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Megaphone className="w-4 h-4 text-emerald-400" />
+                    SMS Todos Online
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-900/60 text-emerald-300">
+                    {onlineNonAdminCount} online
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPlayerSms('__ALL__')}
+                  className={`w-full text-left p-2.5 rounded-xl border text-xs font-bold flex items-center justify-between transition-all ${
+                    activeTarget === '__ALL__'
+                      ? 'bg-red-950/70 border-red-500 text-red-200'
+                      : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:border-neutral-700'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-red-400" />
+                    SMS Todos Jogadores
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-neutral-800 text-neutral-300">
+                    {allPlayers.length}
+                  </span>
+                </button>
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={smsSearchTerm}
+                  onChange={(e) => setSmsSearchTerm(e.target.value)}
+                  placeholder="Procurar jogador..."
+                  className="w-full bg-neutral-900 border border-neutral-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
+                {sortedPlayers.map((p) => {
+                  const unread = unreadByPlayer.get(p.id) || 0;
+                  const lastMsg = lastMsgByPlayer.get(p.id);
+                  const isOnline = onlinePresenceByUserId.has(p.id);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => openPlayerSms(p.id)}
+                      className={`w-full text-left p-2.5 rounded-xl border transition-colors ${
+                        activeTarget === p.id
+                          ? 'bg-neutral-900 border-yellow-500'
+                          : 'bg-neutral-900/40 border-neutral-800/80 hover:border-neutral-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-neutral-600'
+                            }`}
+                          />
+                          <span className="font-bold text-white text-xs truncate">{p.name}</span>
+                        </div>
+                        {unread > 0 ? (
+                          <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-black shrink-0">
+                            {unread}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-neutral-500 font-mono shrink-0">
+                            {p.kzBalance.toLocaleString('pt-AO')} Kz
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-neutral-400 truncate mt-1">
+                        {lastMsg ? lastMsg.text : p.phone}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Pane: Thread, Award Prize & Send SMS */}
+            <div className="md:col-span-8 flex flex-col h-[620px] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 pb-3 mb-3">
+                <div>
+                  <h4 className="font-black text-white text-sm flex items-center gap-2">
+                    {activeTarget === '__ONLINE__'
+                      ? '📢 Enviar SMS para Todos os Jogadores Online'
+                      : activeTarget === '__ALL__'
+                        ? '📣 Enviar SMS para Todos os Jogadores'
+                        : selectedTargetPlayer?.name || 'Jogador'}
+                  </h4>
+                  <span className="text-[11px] text-neutral-400">
+                    {selectedTargetPlayer
+                      ? `Tel: ${selectedTargetPlayer.phone} · Saldo Real: ${selectedTargetPlayer.kzBalance.toLocaleString('pt-AO')} Kz / ${selectedTargetPlayer.usdtBalance} USDT`
+                      : 'As mensagens chegam instantaneamente na caixa SMS flutuante no canto inferior direito dos jogadores.'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {selectedTargetPlayer && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openWithdrawAccessModal(selectedTargetPlayer)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition-all ${
+                          selectedTargetPlayer.withdrawEnabled
+                            ? 'bg-emerald-500 text-black border-emerald-300'
+                            : 'bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border-emerald-500/50'
+                        }`}
+                        title={
+                          selectedTargetPlayer.withdrawEnabled
+                            ? 'Botão de Saque ativo para este jogador (clique para gerir)'
+                            : 'Enviar botão de Saque para este jogador'
+                        }
+                      >
+                        <Banknote className="w-3.5 h-3.5" />
+                        <span>{selectedTargetPlayer.withdrawEnabled ? 'Saque Ativo ✓' : 'Enviar Saque'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSmsPrizeOpen((v) => !v)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition-all ${
+                          smsPrizeOpen
+                            ? 'bg-yellow-500 text-black border-yellow-300'
+                            : 'bg-amber-500/20 hover:bg-amber-500/35 text-yellow-300 border-yellow-500/50'
+                        }`}
+                      >
+                        <Gift className="w-3.5 h-3.5" />
+                        <span>Premiar Jogador</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSmsSelectedAdminPlayerId(activeTarget);
+                      setSmsDrawerOpen(true);
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-bold border border-neutral-700"
+                  >
+                    Abrir Caixa Flutuante
+                  </button>
+                </div>
+              </div>
+
+              {smsFeedback && (
+                <div
+                  className={`mb-3 p-2.5 rounded-xl border text-xs font-bold ${
+                    smsFeedback.type === 'ok'
+                      ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
+                      : 'bg-red-950/70 border-red-500 text-red-200'
+                  }`}
+                >
+                  {smsFeedback.text}
+                </div>
+              )}
+
+              {/* Direct Prize Panel */}
+              {smsPrizeOpen && selectedTargetPlayer && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (busyActionId === 'sms_award_prize') return;
+                    if (!(smsPrizeAmount > 0)) {
+                      setSmsFeedback({ type: 'err', text: 'Indique um valor de prémio válido.' });
+                      return;
+                    }
+                    setBusyActionId('sms_award_prize');
+                    setSmsFeedback(null);
+                    const res = await adminAwardPrizeSms({
+                      playerId: selectedTargetPlayer.id,
+                      currency: smsPrizeCurrency,
+                      amount: smsPrizeAmount,
+                      reason: smsPrizeReason.trim() || undefined
+                    });
+                    setBusyActionId(null);
+                    if (!res.ok) {
+                      setSmsFeedback({ type: 'err', text: res.error || 'Erro ao premiar jogador.' });
+                      return;
+                    }
+                    setSmsPrizeReason('');
+                    setSmsPrizeOpen(false);
+                    setSmsFeedback({
+                      type: 'ok',
+                      text: `Prémio de ${smsPrizeAmount.toLocaleString('pt-AO')} ${smsPrizeCurrency === 'KZ' ? 'Kz' : 'USDT'} creditado e enviado por SMS para ${selectedTargetPlayer.name}!`
+                    });
+                  }}
+                  className="mb-3 p-3.5 rounded-xl bg-gradient-to-br from-amber-950/60 to-neutral-950 border border-yellow-500/50 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-black text-yellow-300 flex items-center gap-1.5">
+                      <Gift className="w-4 h-4" />
+                      Creditar Prémio & Notificar via Caixa SMS Flutuante
+                    </span>
+                    <div className="flex gap-1.5">
+                      {(['KZ', 'USDT'] as Currency[]).map((cur) => (
+                        <button
+                          key={cur}
+                          type="button"
+                          onClick={() => {
+                            setSmsPrizeCurrency(cur);
+                            setSmsPrizeAmount(cur === 'KZ' ? 2500 : 5);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-black ${
+                            smsPrizeCurrency === cur
+                              ? 'bg-yellow-500 text-black'
+                              : 'bg-neutral-800 text-neutral-300'
+                          }`}
+                        >
+                          {cur}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {(smsPrizeCurrency === 'KZ' ? [1000, 2500, 5000, 10000, 25000] : [2, 5, 10, 25, 50]).map(
+                      (preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setSmsPrizeAmount(preset)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            smsPrizeAmount === preset
+                              ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                              : 'bg-neutral-900 border-neutral-700 text-neutral-300'
+                          }`}
+                        >
+                          {preset.toLocaleString('pt-AO')} {smsPrizeCurrency === 'KZ' ? 'Kz' : 'USDT'}
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      step={smsPrizeCurrency === 'KZ' ? 100 : 0.5}
+                      value={smsPrizeAmount}
+                      onChange={(e) => setSmsPrizeAmount(Number(e.target.value) || 0)}
+                      className="sm:col-span-2 bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs font-mono font-bold text-yellow-300 focus:outline-none focus:border-yellow-500"
+                      placeholder="Valor"
+                    />
+                    <input
+                      type="text"
+                      value={smsPrizeReason}
+                      onChange={(e) => setSmsPrizeReason(e.target.value)}
+                      className="sm:col-span-2 bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                      placeholder="Motivo (ex: Prémio ativo)"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyActionId === 'sms_award_prize'}
+                      className="sm:col-span-2 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-yellow-500 text-black font-black text-xs hover:brightness-110 disabled:opacity-50"
+                    >
+                      {busyActionId === 'sms_award_prize' ? 'A enviar...' : 'Creditar & Premiar'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Messages List */}
+              <div className="flex-1 overflow-y-auto space-y-2.5 text-xs mb-3 pr-1">
+                {threadMessages.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-neutral-500 text-xs text-center px-6">
+                    Sem mensagens nesta conversa. Envie uma SMS abaixo ou clique em &quot;Premiar Jogador&quot;.
+                  </div>
+                ) : (
+                  threadMessages.map((m) => {
+                    if (m.kind === 'prize') {
+                      return (
+                        <div
+                          key={m.id}
+                          className="ml-auto max-w-[82%] p-3 rounded-xl bg-gradient-to-br from-amber-950/80 to-emerald-950/70 border border-yellow-500/60 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-[10px] font-black text-yellow-300 flex items-center gap-1">
+                              <Gift className="w-3.5 h-3.5" /> Prémio Creditado
+                            </span>
+                            <span className="text-[10px] text-neutral-400">{m.createdAt}</span>
+                          </div>
+                          {m.prizeAmount && (
+                            <p className="text-sm font-black text-emerald-400">
+                              +{m.prizeAmount.toLocaleString('pt-AO')}{' '}
+                              {m.prizeCurrency === 'KZ' ? 'Kz' : 'USDT'}
+                            </p>
+                          )}
+                          <p className="text-neutral-100">{m.text}</p>
+                        </div>
+                      );
+                    }
+
+                    if (m.kind === 'broadcast') {
+                      return (
+                        <div
+                          key={m.id}
+                          className="ml-auto max-w-[85%] p-3 rounded-xl bg-red-950/50 border border-red-500/50 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black text-red-300 flex items-center gap-1">
+                              <Megaphone className="w-3 h-3" /> Comunicado Geral
+                            </span>
+                            <span className="text-[10px] text-neutral-400">{m.createdAt}</span>
+                          </div>
+                          <p className="text-neutral-100">{m.text}</p>
+                        </div>
+                      );
+                    }
+
+                    const isFromAdmin = m.senderRole === 'admin';
+                    return (
+                      <div
+                        key={m.id}
+                        className={`p-3 rounded-xl max-w-[80%] ${
+                          isFromAdmin
+                            ? 'ml-auto bg-red-600 text-white'
+                            : 'mr-auto bg-neutral-800 border border-neutral-700 text-neutral-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-0.5">
+                          <span className="text-[10px] font-black opacity-80">
+                            {isFromAdmin ? m.senderName : m.playerName}
+                          </span>
+                        </div>
+                        <p className="whitespace-pre-wrap break-words">{m.text}</p>
+                        <div className="flex items-center justify-end gap-1 mt-1">
+                          <span className="text-[9px] opacity-75">{m.createdAt}</span>
+                          {isFromAdmin && <CheckCheck className="w-3 h-3 opacity-80" />}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Send SMS Form */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = smsDraftText.trim();
+                  if (!clean || busyActionId === 'sms_send') return;
+                  setBusyActionId('sms_send');
+                  setSmsFeedback(null);
+                  const res = await adminSendSms({ playerId: activeTarget, text: clean });
+                  setBusyActionId(null);
+                  if (!res.ok) {
+                    setSmsFeedback({ type: 'err', text: res.error || 'Erro ao enviar SMS.' });
+                    return;
+                  }
+                  setSmsDraftText('');
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  maxLength={600}
+                  value={smsDraftText}
+                  onChange={(e) => setSmsDraftText(e.target.value)}
+                  placeholder={
+                    activeTarget === '__ONLINE__'
+                      ? 'Escrever SMS para todos os jogadores online...'
+                      : activeTarget === '__ALL__'
+                        ? 'Escrever SMS para todos os jogadores...'
+                        : `Enviar SMS para ${selectedTargetPlayer?.name || 'jogador'}...`
+                  }
+                  className="flex-1 bg-neutral-950 border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+                <button
+                  type="submit"
+                  disabled={busyActionId === 'sms_send' || !smsDraftText.trim()}
+                  className="px-4 py-2.5 bg-gradient-to-r from-red-600 to-yellow-500 text-white font-black text-xs rounded-xl hover:brightness-110 disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{busyActionId === 'sms_send' ? 'A enviar...' : 'Enviar SMS'}</span>
+                </button>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* G. FORMAS DE PAGAMENTO – EDITAR IBAN, EXPRESS E USDT */}
       {adminTab === 'payments' && (
@@ -2997,6 +3572,248 @@ export const AdminPanel: React.FC = () => {
                 className="flex-1 py-2.5 bg-gradient-to-r from-red-600 to-yellow-500 text-white font-black text-xs rounded-xl hover:brightness-110 disabled:opacity-50"
               >
                 {busyActionId === 'grant_bonus' ? 'A conceder...' : 'Confirmar Crédito'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Enviar / Gerir Botão de Saque por Jogador */}
+      {withdrawTargetPlayer && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-emerald-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/50 flex items-center justify-center">
+                  <Banknote className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <h4 className="font-black text-white text-base">Enviar Saque para Jogador</h4>
+                  <p className="text-xs text-neutral-400">
+                    O botão &ldquo;Sacar Valor&rdquo; só aparece para o jogador se for enviado aqui.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWithdrawTargetPlayer(null)}
+                className="text-neutral-400 hover:text-white text-sm font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 text-xs space-y-1.5 text-neutral-300">
+              <div className="flex items-center justify-between">
+                <span>
+                  <b>Jogador:</b> {withdrawTargetPlayer.name}
+                  {withdrawTargetPlayer.phone ? ` (${withdrawTargetPlayer.phone})` : ''}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                    withdrawTargetPlayer.withdrawEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
+                      : 'bg-neutral-800 text-neutral-400'
+                  }`}
+                >
+                  {withdrawTargetPlayer.withdrawEnabled ? 'Saque Ativo' : 'Oculto'}
+                </span>
+              </div>
+              <p>
+                <b>Saldo Real Atual:</b>{' '}
+                <span className="text-white font-bold tabular-nums">
+                  {withdrawTargetPlayer.kzBalance.toLocaleString('pt-AO')} Kz
+                </span>{' '}
+                ·{' '}
+                <span className="text-emerald-400 font-bold tabular-nums">
+                  {withdrawTargetPlayer.usdtBalance.toLocaleString('pt-AO')} USDT
+                </span>
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWithdrawSendWithCredit(false)}
+                  className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
+                    !withdrawSendWithCredit
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <span className="block">Liberar Saldo Atual</span>
+                  <span className="text-[10px] font-medium opacity-80">Mostra botão de saque</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWithdrawSendWithCredit(true)}
+                  className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
+                    withdrawSendWithCredit
+                      ? 'bg-yellow-500/20 border-yellow-400 text-yellow-200'
+                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <span className="block">Enviar Valor + Saque</span>
+                  <span className="text-[10px] font-medium opacity-80">Credita &amp; libera saque</span>
+                </button>
+              </div>
+
+              {withdrawSendWithCredit && (
+                <div className="p-3 rounded-xl bg-neutral-950 border border-yellow-500/30 space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                        Moeda
+                      </label>
+                      <select
+                        value={withdrawSendCurrency}
+                        onChange={(e) => {
+                          const nextCur = e.target.value as Currency;
+                          setWithdrawSendCurrency(nextCur);
+                          setWithdrawSendAmount(nextCur === 'KZ' ? 5000 : 10);
+                        }}
+                        className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white font-bold focus:outline-none focus:border-yellow-500"
+                      >
+                        <option value="KZ">Kwanza (KZ)</option>
+                        <option value="USDT">USDT</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                        Valor a Enviar
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        step={withdrawSendCurrency === 'KZ' ? 500 : 1}
+                        value={withdrawSendAmount}
+                        onChange={(e) => setWithdrawSendAmount(Math.max(0, Number(e.target.value)))}
+                        className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white font-bold tabular-nums focus:outline-none focus:border-yellow-500"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                      Mensagem / Motivo (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={withdrawSendReason}
+                      onChange={(e) => setWithdrawSendReason(e.target.value)}
+                      placeholder="Ex: Prémio liberado para saque bancário"
+                      className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-yellow-500"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {withdrawModalFeedback && (
+              <div
+                className={`p-2.5 rounded-xl border text-xs font-bold ${
+                  withdrawModalFeedback.type === 'ok'
+                    ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                    : 'bg-red-950/70 border-red-500/60 text-red-300'
+                }`}
+              >
+                {withdrawModalFeedback.text}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              {withdrawTargetPlayer.withdrawEnabled && (
+                <button
+                  type="button"
+                  disabled={busyActionId === `withdraw_access_${withdrawTargetPlayer.id}`}
+                  onClick={async () => {
+                    setWithdrawModalFeedback(null);
+                    setBusyActionId(`withdraw_access_${withdrawTargetPlayer.id}`);
+                    const res = await adminSendWithdrawToPlayer({
+                      userId: withdrawTargetPlayer.id,
+                      enabled: false
+                    });
+                    setBusyActionId(null);
+                    if (!res.ok) {
+                      setWithdrawModalFeedback({ type: 'err', text: res.error || 'Erro ao ocultar saque.' });
+                      return;
+                    }
+                    setWithdrawTargetPlayer((prev) => (prev ? { ...prev, withdrawEnabled: false } : null));
+                    setWithdrawModalFeedback({
+                      type: 'ok',
+                      text: `Botão de Saque removido da tela de ${withdrawTargetPlayer.name}.`
+                    });
+                  }}
+                  className="px-3 py-2.5 bg-red-900/60 hover:bg-red-800 text-red-200 border border-red-700 font-bold text-xs rounded-xl disabled:opacity-50"
+                >
+                  Ocultar Saque
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={busyActionId === `withdraw_access_${withdrawTargetPlayer.id}`}
+                onClick={() => setWithdrawTargetPlayer(null)}
+                className="flex-1 py-2.5 bg-neutral-800 text-neutral-300 font-bold text-xs rounded-xl hover:bg-neutral-700 disabled:opacity-50"
+              >
+                Fechar
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  busyActionId === `withdraw_access_${withdrawTargetPlayer.id}` ||
+                  (withdrawSendWithCredit && (!Number.isFinite(withdrawSendAmount) || withdrawSendAmount <= 0))
+                }
+                onClick={async () => {
+                  if (withdrawSendWithCredit && (!Number.isFinite(withdrawSendAmount) || withdrawSendAmount <= 0)) {
+                    setWithdrawModalFeedback({ type: 'err', text: 'Indique um valor válido para enviar.' });
+                    return;
+                  }
+                  setWithdrawModalFeedback(null);
+                  setBusyActionId(`withdraw_access_${withdrawTargetPlayer.id}`);
+                  const res = await adminSendWithdrawToPlayer({
+                    userId: withdrawTargetPlayer.id,
+                    enabled: true,
+                    amount: withdrawSendWithCredit ? withdrawSendAmount : undefined,
+                    currency: withdrawSendWithCredit ? withdrawSendCurrency : undefined,
+                    reason: withdrawSendReason.trim() || undefined
+                  });
+                  setBusyActionId(null);
+                  if (!res.ok) {
+                    setWithdrawModalFeedback({ type: 'err', text: res.error || 'Não foi possível enviar o saque.' });
+                    return;
+                  }
+                  setWithdrawTargetPlayer((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          withdrawEnabled: true,
+                          kzBalance:
+                            withdrawSendWithCredit && withdrawSendCurrency === 'KZ'
+                              ? prev.kzBalance + withdrawSendAmount
+                              : prev.kzBalance,
+                          usdtBalance:
+                            withdrawSendWithCredit && withdrawSendCurrency === 'USDT'
+                              ? prev.usdtBalance + withdrawSendAmount
+                              : prev.usdtBalance
+                        }
+                      : null
+                  );
+                  setWithdrawModalFeedback({
+                    type: 'ok',
+                    text: withdrawSendWithCredit
+                      ? `Enviado ${withdrawSendAmount.toLocaleString('pt-AO')} ${withdrawSendCurrency === 'KZ' ? 'Kz' : 'USDT'} e botão de Saque liberado para ${withdrawTargetPlayer.name}!`
+                      : `Botão de Saque enviado e ativo na tela de ${withdrawTargetPlayer.name}!`
+                  });
+                }}
+                className="flex-1 py-2.5 bg-gradient-to-r from-emerald-500 to-yellow-500 text-black font-black text-xs rounded-xl hover:brightness-110 disabled:opacity-50"
+              >
+                {busyActionId === `withdraw_access_${withdrawTargetPlayer.id}`
+                  ? 'A enviar...'
+                  : withdrawSendWithCredit
+                    ? 'Enviar Valor & Saque'
+                    : 'Enviar Botão de Saque'}
               </button>
             </div>
           </div>

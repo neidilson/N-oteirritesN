@@ -15,11 +15,22 @@ import { SupportView } from './components/SupportView';
 import { AdminPanel } from './components/AdminPanel';
 import { PalancaJetView } from './components/PalancaJetView';
 import { AuthView } from './components/AuthView';
+import { FloatingSmsBox } from './components/FloatingSmsBox';
+import { WithdrawModal } from './components/WithdrawModal';
 import { AppNotification } from './types';
-import { Gift, Bell, X, Wallet, Swords } from 'lucide-react';
+import { Gift, Bell, X, Wallet, Swords, Banknote } from 'lucide-react';
 
 function MainLayout() {
-  const { activeTab, setActiveTab, isLoggedIn, authLoading, notifications, markNotificationsRead } = useGame();
+  const {
+    activeTab,
+    setActiveTab,
+    isLoggedIn,
+    authLoading,
+    notifications,
+    markNotificationsRead,
+    canQuickWithdraw,
+    openWithdrawModal
+  } = useGame();
   const [bannerQueue, setBannerQueue] = useState<AppNotification[]>([]);
   const shownIdsRef = useRef<Set<string>>(new Set());
 
@@ -71,9 +82,15 @@ function MainLayout() {
       {/* Top Bar */}
       <Navbar />
 
+      {/* Top-Right Floating Admin SMS & Prize Chat */}
+      <FloatingSmsBox />
+
+      {/* Quick Withdraw Modal (Bank Details + Confirmation) */}
+      <WithdrawModal />
+
       {/* Unread / Live In-App Notifications Toast Stack */}
       {bannerQueue.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-[80] max-w-sm w-[calc(100%-2rem)] space-y-2">
+        <div className="fixed bottom-20 right-3 sm:right-5 z-[80] max-w-sm w-[calc(100%-1.5rem)] space-y-2">
           {bannerQueue.map((notif) => (
             <div
               key={notif.id}
@@ -98,17 +115,32 @@ function MainLayout() {
                 <div className="flex items-center justify-between gap-2 mt-2">
                   <span className="text-[10px] text-neutral-500">{notif.createdAt}</span>
                   {(notif.type === 'bonus' || notif.type === 'deposit' || notif.type === 'withdraw' || notif.type === 'system') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTab('wallet');
-                        setBannerQueue((prev) => prev.filter((item) => item.id !== notif.id));
-                      }}
-                      className="text-[10px] font-bold text-yellow-400 hover:text-yellow-300 flex items-center gap-1"
-                    >
-                      <Wallet className="w-3 h-3" />
-                      Ver Carteira
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      {(notif.type === 'bonus' || (notif.type === 'deposit' && !notif.title.toLowerCase().includes('rejeitad'))) && canQuickWithdraw && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBannerQueue((prev) => prev.filter((item) => item.id !== notif.id));
+                            openWithdrawModal();
+                          }}
+                          className="text-[10px] font-black text-black bg-gradient-to-r from-emerald-400 to-yellow-400 px-2.5 py-1 rounded-lg hover:brightness-110 flex items-center gap-1"
+                        >
+                          <Banknote className="w-3 h-3" />
+                          Sacar Valor
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('wallet');
+                          setBannerQueue((prev) => prev.filter((item) => item.id !== notif.id));
+                        }}
+                        className="text-[10px] font-bold text-yellow-400 hover:text-yellow-300 flex items-center gap-1"
+                      >
+                        <Wallet className="w-3 h-3" />
+                        Ver Carteira
+                      </button>
+                    </div>
                   )}
                   {notif.type === 'invite' && (
                     <button

@@ -28,7 +28,8 @@ import type {
   PalancaJetPhase,
   PalancaJetPublicState,
   BotDifficulty,
-  OnlineUserPresence
+  OnlineUserPresence,
+  AdminSmsMessage
 } from './src/types/index.ts';
 import {
   SAFE_CELLS,
@@ -419,11 +420,12 @@ function broadcastRoomTick(roomId: string, turnTimer: number) {
 async function pushUserSync(userId: string) {
   if (!userId || userId.startsWith('bot_')) return;
   try {
-    const [user, transactions, matchHistory, notifications] = await Promise.all([
+    const [user, transactions, matchHistory, notifications, smsMessages] = await Promise.all([
       db.getUserById(userId),
       db.getUserTransactions(userId),
       db.getUserMatchHistory(userId),
-      db.getUserNotifications(userId)
+      db.getUserNotifications(userId),
+      db.getPlayerSmsMessages(userId)
     ]);
     if (!user) return;
     const payload = JSON.stringify({
@@ -431,7 +433,8 @@ async function pushUserSync(userId: string) {
       user,
       transactions,
       matchHistory,
-      notifications
+      notifications,
+      smsMessages
     });
     for (const [ws, meta] of clientsMap.entries()) {
       if (ws.readyState === WebSocket.OPEN && meta.userId === userId) {
@@ -443,6 +446,15 @@ async function pushUserSync(userId: string) {
     }
   } catch (err) {
     console.error('[N – WS] Erro em pushUserSync:', err);
+  }
+}
+
+function sendSocketSms(message: AdminSmsMessage) {
+  const payload = JSON.stringify({ type: 'sms:new', message });
+  for (const [ws, meta] of clientsMap.entries()) {
+    if (ws.readyState === WebSocket.OPEN && (meta.userId === message.playerId || meta.isAdmin)) {
+      ws.send(payload);
+    }
   }
 }
 
@@ -1897,12 +1909,13 @@ async function startServer() {
         res.status(400).json({ error: result.error });
         return;
       }
-      const [transactions, matchHistory, supportTickets, notifications, paymentSettings, cfg] =
+      const [transactions, matchHistory, supportTickets, notifications, smsMessages, paymentSettings, cfg] =
         await Promise.all([
           db.getUserTransactions(result.user.id),
           db.getUserMatchHistory(result.user.id),
           db.getUserSupportTickets(result.user.id),
           db.getUserNotifications(result.user.id),
+          db.getPlayerSmsMessages(result.user.id),
           db.getPaymentSettings(),
           db.getPlatformConfig()
         ]);
@@ -1914,6 +1927,7 @@ async function startServer() {
         matchHistory,
         supportTickets,
         notifications,
+        smsMessages,
         paymentSettings,
         platformConfig: cfg
       });
@@ -1934,12 +1948,13 @@ async function startServer() {
         res.status(401).json({ error: result.error });
         return;
       }
-      const [transactions, matchHistory, supportTickets, notifications, paymentSettings, cfg] =
+      const [transactions, matchHistory, supportTickets, notifications, smsMessages, paymentSettings, cfg] =
         await Promise.all([
           db.getUserTransactions(result.user.id),
           db.getUserMatchHistory(result.user.id),
           db.getUserSupportTickets(result.user.id),
           db.getUserNotifications(result.user.id),
+          db.getPlayerSmsMessages(result.user.id),
           db.getPaymentSettings(),
           db.getPlatformConfig()
         ]);
@@ -1950,6 +1965,7 @@ async function startServer() {
         matchHistory,
         supportTickets,
         notifications,
+        smsMessages,
         paymentSettings,
         platformConfig: cfg
       });
@@ -1988,12 +2004,13 @@ async function startServer() {
         res.status(404).json({ error: 'Utilizador não encontrado.' });
         return;
       }
-      const [transactions, matchHistory, supportTickets, notifications, paymentSettings, cfg] =
+      const [transactions, matchHistory, supportTickets, notifications, smsMessages, paymentSettings, cfg] =
         await Promise.all([
           db.getUserTransactions(user.id),
           db.getUserMatchHistory(user.id),
           db.getUserSupportTickets(user.id),
           db.getUserNotifications(user.id),
+          db.getPlayerSmsMessages(user.id),
           db.getPaymentSettings(),
           db.getPlatformConfig()
         ]);
@@ -2003,6 +2020,7 @@ async function startServer() {
         matchHistory,
         supportTickets,
         notifications,
+        smsMessages,
         paymentSettings,
         platformConfig: cfg
       });
@@ -2367,6 +2385,55 @@ async function startServer() {
     }
   });
 
+  // ---------- Floating Admin SMS Endpoints ----------
+  app.get('/api/sms', requireUser, async (req: AuthedRequest, res) => {
+    try {
+      const smsMessages = await db.getPlayerSmsMessages(req.session!.userId);
+      res.json({ smsMessages });
+    } catch (err) {
+      console.error('[N – API] GET /api/sms error:', err);
+      res.status(500).json({ error: 'Erro ao carregar mensagens SMS.' });
+    }
+  });
+
+  app.post('/api/sms/send', requireUser, async (req: AuthedRequest, res) => {
+    try {
+      const user = await db.getUserById(req.session!.userId);
+      if (!user) {
+        res.status(404).json({ error: 'Utilizador não encontrado.' });
+        return;
+      }
+      const result = await db.createSmsMessage({
+        playerId: user.id,
+        senderRole: 'player',
+        senderName: user.name,
+        text: String(req.body?.text || ''),
+        kind: 'sms'
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      sendSocketSms(result.message);
+      broadcastAdminRefresh();
+      const smsMessages = await db.getPlayerSmsMessages(user.id);
+      res.status(201).json({ message: result.message, smsMessages });
+    } catch (err) {
+      console.error('[N – API] POST /api/sms/send error:', err);
+      res.status(500).json({ error: 'Erro ao enviar SMS.' });
+    }
+  });
+
+  app.post('/api/sms/read', requireUser, async (req: AuthedRequest, res) => {
+    try {
+      const smsMessages = await db.markSmsReadByPlayer(req.session!.userId);
+      res.json({ smsMessages });
+    } catch (err) {
+      console.error('[N – API] POST /api/sms/read error:', err);
+      res.status(500).json({ error: 'Erro ao marcar SMS como lidas.' });
+    }
+  });
+
   // ---------- Admin Endpoints ----------
   app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     try {
@@ -2375,6 +2442,174 @@ async function startServer() {
     } catch (err) {
       console.error('[N – API] /api/admin/overview error:', err);
       res.status(500).json({ error: 'Erro ao carregar dados administrativos.' });
+    }
+  });
+
+  app.get('/api/admin/sms', requireAdmin, async (_req, res) => {
+    try {
+      const smsMessages = await db.getAllSmsMessagesForAdmin();
+      res.json({ smsMessages });
+    } catch (err) {
+      console.error('[N – API] GET /api/admin/sms error:', err);
+      res.status(500).json({ error: 'Erro ao carregar SMS administrativas.' });
+    }
+  });
+
+  app.post('/api/admin/sms/read/:playerId', requireAdmin, async (req, res) => {
+    try {
+      await db.markSmsReadByAdmin(String(req.params.playerId || ''));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[N – API] POST /api/admin/sms/read error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar leitura de SMS.' });
+    }
+  });
+
+  app.post('/api/admin/sms/send', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const target = String(req.body?.playerId || '').trim();
+      const text = String(req.body?.text || '').trim();
+      if (!target || !text) {
+        res.status(400).json({ error: 'Selecione o destinatário e escreva a SMS.' });
+        return;
+      }
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const senderName = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      let targetIds: string[] = [];
+      let kind: 'sms' | 'broadcast' = 'sms';
+      if (target === '__ONLINE__') {
+        kind = 'broadcast';
+        const snapshot = getOnlineUsersSnapshot();
+        targetIds = snapshot.onlineUsers
+          .map((u) => u.userId)
+          .filter((id) => Boolean(id) && !id.startsWith('bot_') && id !== 'admin_n');
+      } else if (target === '__ALL__') {
+        kind = 'broadcast';
+        targetIds = await db.getAllActivePlayerIds();
+      } else {
+        targetIds = [target];
+      }
+
+      targetIds = Array.from(new Set(targetIds));
+      if (targetIds.length === 0) {
+        res.status(400).json({ error: 'Nenhum jogador encontrado para enviar a SMS.' });
+        return;
+      }
+
+      const created: AdminSmsMessage[] = [];
+      for (const pid of targetIds) {
+        const result = await db.createSmsMessage({
+          playerId: pid,
+          senderRole: 'admin',
+          senderName,
+          text,
+          kind
+        });
+        if (result.ok) {
+          created.push(result.message);
+          sendSocketSms(result.message);
+          void sendWebPushToUser(pid, {
+            title: kind === 'broadcast' ? 'Comunicado SMS · Admin N' : 'Nova SMS · Admin N',
+            body: text.slice(0, 140),
+            url: '/',
+            tag: 'nti-admin-sms'
+          });
+        }
+      }
+
+      if (created.length === 0) {
+        res.status(400).json({ error: 'Não foi possível enviar a SMS.' });
+        return;
+      }
+
+      const smsMessages = await db.getAllSmsMessagesForAdmin();
+      broadcastAdminRefresh();
+      res.status(201).json({ messages: created, smsMessages });
+    } catch (err) {
+      console.error('[N – API] POST /api/admin/sms/send error:', err);
+      res.status(500).json({ error: 'Erro ao enviar SMS administrativa.' });
+    }
+  });
+
+  app.post('/api/admin/sms/award', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const playerId = String(req.body?.playerId || '').trim();
+      const rawCurrency = String(req.body?.currency || 'KZ');
+      const currency: Currency = rawCurrency === 'USDT' ? 'USDT' : 'KZ';
+      const amount = Number(req.body?.amount);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+      if (!playerId) {
+        res.status(400).json({ error: 'Selecione um jogador para premiar.' });
+        return;
+      }
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const grantedBy = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const bonusRes = await db.adminGrantBonus({
+        userId: playerId,
+        currency,
+        amount,
+        reason: reason || 'Prémio direto via SMS do Administrador',
+        grantedBy
+      });
+
+      if (!bonusRes.ok) {
+        res.status(400).json({ error: bonusRes.error });
+        return;
+      }
+
+      const formattedVal = `${bonusRes.transaction.amount.toLocaleString('pt-AO')} ${
+        currency === 'KZ' ? 'Kz' : 'USDT'
+      }`;
+      const smsText = reason
+        ? `🎁 Prémio atribuído: +${formattedVal} — ${reason}`
+        : `🎁 Parabéns! Recebeste um prémio de +${formattedVal} diretamente na tua carteira!`;
+
+      const smsRes = await db.createSmsMessage({
+        playerId: bonusRes.user.id,
+        senderRole: 'admin',
+        senderName: grantedBy,
+        text: smsText,
+        kind: 'prize',
+        prizeAmount: bonusRes.transaction.amount,
+        prizeCurrency: currency
+      });
+
+      if (smsRes.ok) {
+        sendSocketSms(smsRes.message);
+      }
+
+      await pushUserSync(bonusRes.user.id);
+      await notifyAndPushUser({
+        userId: bonusRes.user.id,
+        title: bonusRes.notification.title,
+        body: bonusRes.notification.body,
+        pushBody: `Recebeste um prémio de ${formattedVal} do Administrador N!`,
+        type: 'bonus',
+        url: '/?tab=wallet',
+        existingNotification: bonusRes.notification
+      });
+
+      const [overview, smsMessages] = await Promise.all([
+        db.getAdminOverview(),
+        db.getAllSmsMessagesForAdmin()
+      ]);
+      broadcastAdminRefresh();
+
+      res.status(201).json({
+        user: bonusRes.user,
+        transaction: bonusRes.transaction,
+        message: smsRes.ok ? smsRes.message : null,
+        smsMessages,
+        overview
+      });
+    } catch (err) {
+      console.error('[N – API] POST /api/admin/sms/award error:', err);
+      res.status(500).json({ error: 'Erro ao premiar jogador via SMS.' });
     }
   });
 
@@ -2496,6 +2731,7 @@ async function startServer() {
         });
       }
       const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
       res.json({ transaction: result.transaction, overview });
     } catch (err) {
       console.error('[N – API] approve withdrawal error:', err);
@@ -2522,6 +2758,7 @@ async function startServer() {
         });
       }
       const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
       res.json({ transaction: result.transaction, overview });
     } catch (err) {
       console.error('[N – API] reject withdrawal error:', err);
@@ -2542,6 +2779,80 @@ async function startServer() {
     } catch (err) {
       console.error('[N – API] suspend user error:', err);
       res.status(500).json({ error: 'Erro ao atualizar suspensão.' });
+    }
+  });
+
+  app.post('/api/admin/users/:userId/withdraw-access', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetUserId = String(req.params.userId || '').trim();
+      const enabled = Boolean(req.body?.enabled);
+      const rawAmount = Number(req.body?.amount || 0);
+      const currency: Currency = req.body?.currency === 'USDT' ? 'USDT' : 'KZ';
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const grantedBy = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const result = await db.adminSetUserWithdrawAccess({
+        userId: targetUserId,
+        enabled,
+        amount: rawAmount > 0 ? rawAmount : undefined,
+        currency,
+        reason: reason || undefined,
+        grantedBy
+      });
+
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      if (enabled) {
+        const hasCredit = Number.isFinite(rawAmount) && rawAmount > 0;
+        const formattedVal = hasCredit
+          ? `${(currency === 'KZ' ? Math.round(rawAmount) : Number(rawAmount.toFixed(4))).toLocaleString('pt-AO')} ${
+              currency === 'KZ' ? 'Kz' : 'USDT'
+            }`
+          : '';
+        const smsText = hasCredit
+          ? `💸 Saque enviado pelo Administrador: +${formattedVal}. Clique em "Sacar Valor" para informar os seus dados bancários.`
+          : `💸 O Administrador liberou o botão de Saque na sua tela. Clique em "Sacar Valor" para preencher os seus dados bancários.`;
+        const smsRes = await db.createSmsMessage({
+          playerId: result.user.id,
+          senderRole: 'admin',
+          senderName: grantedBy,
+          text: reason ? `${smsText} (${reason})` : smsText,
+          kind: hasCredit ? 'prize' : 'sms',
+          prizeAmount: hasCredit ? (currency === 'KZ' ? Math.round(rawAmount) : Number(rawAmount.toFixed(4))) : undefined,
+          prizeCurrency: hasCredit ? currency : undefined
+        });
+        if (smsRes.ok) {
+          sendSocketSms(smsRes.message);
+        }
+      }
+
+      await pushUserSync(result.user.id);
+      if (enabled && result.notification) {
+        await notifyAndPushUser({
+          userId: result.user.id,
+          title: result.notification.title,
+          body: result.notification.body,
+          pushBody: result.notification.body,
+          type: 'bonus',
+          url: '/?tab=wallet',
+          existingNotification: result.notification
+        });
+      }
+
+      const [overview, smsMessages] = await Promise.all([
+        db.getAdminOverview(),
+        db.getAllSmsMessagesForAdmin()
+      ]);
+      broadcastAdminRefresh();
+      res.json({ user: result.user, smsMessages, overview });
+    } catch (err) {
+      console.error('[N – API] withdraw-access error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar acesso ao saque do jogador.' });
     }
   });
 
@@ -2786,6 +3097,13 @@ async function startServer() {
           type: 'jet:state',
           state: jetManager.getPublicState()
         });
+        if (meta.isAdmin) {
+          const allSms = await db.getAllSmsMessagesForAdmin();
+          sendToClient(ws, {
+            type: 'admin:sms_all',
+            smsMessages: allSms
+          });
+        }
         broadcastRoomsList();
         return;
       }

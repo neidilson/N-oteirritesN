@@ -19,7 +19,8 @@ import {
   PalancaJetChatMessage,
   PalancaJetPublicState,
   BotDifficulty,
-  OnlineUserPresence
+  OnlineUserPresence,
+  AdminSmsMessage
 } from '../types';
 import { soundManager } from '../utils/soundEffects';
 import { getNextPosition } from '../utils/ludoRules';
@@ -120,7 +121,13 @@ interface GameContextType {
     method: PaymentMethod;
     destination: string;
     network?: string;
-  }) => Promise<ActionResult>;
+  }) => Promise<ActionResult & { transaction?: Transaction }>;
+  // Quick Withdraw Modal (when admin sends/validates funds)
+  canQuickWithdraw: boolean;
+  withdrawModalOpen: boolean;
+  withdrawPrefill: { currency?: Currency; amount?: number } | null;
+  openWithdrawModal: (prefill?: { currency?: Currency; amount?: number }) => void;
+  closeWithdrawModal: () => void;
   // Support Actions
   sendSupportMessage: (text: string, subject?: string) => Promise<ActionResult>;
   // Admin Actions
@@ -137,6 +144,32 @@ interface GameContextType {
   adminReplySupport: (ticketId: string, text: string) => Promise<ActionResult>;
   adminToggleUserSuspension: (userId: string) => Promise<ActionResult>;
   adminSetUserBotDifficulty: (userId: string, difficulty: BotDifficulty) => Promise<ActionResult>;
+  adminSendWithdrawToPlayer: (params: {
+    userId: string;
+    enabled: boolean;
+    amount?: number;
+    currency?: Currency;
+    reason?: string;
+  }) => Promise<ActionResult>;
+  // Floating Admin SMS & Prize Chat
+  smsMessages: AdminSmsMessage[];
+  adminSmsMessages: AdminSmsMessage[];
+  unreadSmsCount: number;
+  unreadAdminSmsCount: number;
+  smsDrawerOpen: boolean;
+  setSmsDrawerOpen: (open: boolean) => void;
+  smsSelectedAdminPlayerId: string;
+  setSmsSelectedAdminPlayerId: (id: string) => void;
+  sendPlayerSms: (text: string) => Promise<ActionResult>;
+  markPlayerSmsRead: () => Promise<void>;
+  adminSendSms: (params: { playerId: string; text: string }) => Promise<ActionResult>;
+  adminAwardPrizeSms: (params: {
+    playerId: string;
+    currency: Currency;
+    amount: number;
+    reason?: string;
+  }) => Promise<ActionResult>;
+  adminMarkSmsRead: (playerId: string) => Promise<void>;
   // Payment Receiving Settings (Admin editable IBAN, Express, USDT)
   paymentSettings: PaymentSettings;
   updatePaymentSettings: (settings: Partial<PaymentSettings>) => Promise<ActionResult>;
@@ -374,6 +407,12 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [matchHistory, setMatchHistory] = useState<MatchHistoryEntry[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [smsMessages, setSmsMessages] = useState<AdminSmsMessage[]>([]);
+  const [adminSmsMessages, setAdminSmsMessages] = useState<AdminSmsMessage[]>([]);
+  const [smsDrawerOpen, setSmsDrawerOpen] = useState<boolean>(false);
+  const [smsSelectedAdminPlayerId, setSmsSelectedAdminPlayerId] = useState<string>('');
+  const [withdrawModalOpen, setWithdrawModalOpen] = useState<boolean>(false);
+  const [withdrawPrefill, setWithdrawPrefill] = useState<{ currency?: Currency; amount?: number } | null>(null);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [rankingList, setRankingList] = useState<RankingPlayer[]>([]);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
@@ -510,12 +549,16 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ]);
     if (res.ok && res.data.overview) {
       setAdminOverview(res.data.overview);
+      if (Array.isArray(res.data.overview.smsMessages)) {
+        setAdminSmsMessages(res.data.overview.smsMessages);
+      }
     } else if (!res.ok && (res.status === 401 || res.status === 403)) {
       writeStoredToken(ADMIN_TOKEN_STORAGE_KEY, null);
       setAdminToken(null);
       setIsAdminUnlocked(false);
       setOnlineUsers([]);
       setGuestConnectionsCount(0);
+      setAdminSmsMessages([]);
     }
     if (onlineRes.ok) {
       setOnlineUsers(onlineRes.data.onlineUsers || []);
@@ -558,6 +601,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           transactions: Transaction[];
           matchHistory: MatchHistoryEntry[];
           notifications?: AppNotification[];
+          smsMessages?: AdminSmsMessage[];
           supportTickets: SupportTicket[];
           paymentSettings: PaymentSettings;
           platformConfig: PlatformConfig;
@@ -571,6 +615,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setTransactions(meRes.data.transactions || []);
           setMatchHistory(meRes.data.matchHistory || []);
           setNotifications(meRes.data.notifications || []);
+          setSmsMessages(meRes.data.smsMessages || []);
           setSupportTickets(meRes.data.supportTickets || []);
           if (meRes.data.paymentSettings) setPaymentSettings(meRes.data.paymentSettings);
           if (meRes.data.platformConfig) applyNormalizedPlatformConfig(meRes.data.platformConfig);
@@ -583,6 +628,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
             });
             if (!cancelled && ovRes.ok) {
               setAdminOverview(ovRes.data.overview);
+              if (Array.isArray(ovRes.data.overview.smsMessages)) {
+                setAdminSmsMessages(ovRes.data.overview.smsMessages);
+              }
             }
           }
         } else if (!cancelled) {
@@ -692,6 +740,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (Array.isArray(msg.notifications)) {
             setNotifications(msg.notifications as AppNotification[]);
           }
+          if (Array.isArray(msg.smsMessages)) {
+            setSmsMessages(msg.smsMessages as AdminSmsMessage[]);
+          }
           return;
         }
 
@@ -700,6 +751,43 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (incoming && incoming.id) {
             soundManager.playCoin();
             setNotifications((prev) => (prev.some((n) => n.id === incoming.id) ? prev : [incoming, ...prev]));
+          }
+          return;
+        }
+
+        if (type === 'sms:sync') {
+          if (Array.isArray(msg.smsMessages)) {
+            setSmsMessages(msg.smsMessages as AdminSmsMessage[]);
+          }
+          return;
+        }
+
+        if (type === 'admin:sms_all') {
+          if (isAdminUnlockedRef.current && Array.isArray(msg.smsMessages)) {
+            setAdminSmsMessages(msg.smsMessages as AdminSmsMessage[]);
+          }
+          return;
+        }
+
+        if (type === 'sms:new') {
+          const incoming = msg.message as AdminSmsMessage | undefined;
+          if (incoming && incoming.id) {
+            if (incoming.playerId === currentUserRef.current.id) {
+              if (incoming.senderRole === 'admin') {
+                if (incoming.kind === 'prize') {
+                  soundManager.playCoin();
+                } else {
+                  soundManager.playMessagePop();
+                }
+              }
+              setSmsMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+            }
+            if (isAdminUnlockedRef.current) {
+              if (incoming.senderRole === 'player') {
+                soundManager.playMessagePop();
+              }
+              setAdminSmsMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+            }
           }
           return;
         }
@@ -958,6 +1046,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       transactions: Transaction[];
       matchHistory: MatchHistoryEntry[];
       notifications?: AppNotification[];
+      smsMessages?: AdminSmsMessage[];
       supportTickets: SupportTicket[];
       paymentSettings: PaymentSettings;
       platformConfig: PlatformConfig;
@@ -974,6 +1063,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTransactions(res.data.transactions || []);
     setMatchHistory(res.data.matchHistory || []);
     setNotifications(res.data.notifications || []);
+    setSmsMessages(res.data.smsMessages || []);
     setSupportTickets(res.data.supportTickets || []);
     if (res.data.paymentSettings) setPaymentSettings(res.data.paymentSettings);
     if (res.data.platformConfig) applyNormalizedPlatformConfig(res.data.platformConfig);
@@ -990,6 +1080,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       transactions: Transaction[];
       matchHistory: MatchHistoryEntry[];
       notifications?: AppNotification[];
+      smsMessages?: AdminSmsMessage[];
       supportTickets: SupportTicket[];
       paymentSettings: PaymentSettings;
       platformConfig: PlatformConfig;
@@ -1006,6 +1097,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTransactions(res.data.transactions || []);
     setMatchHistory(res.data.matchHistory || []);
     setNotifications(res.data.notifications || []);
+    setSmsMessages(res.data.smsMessages || []);
     setSupportTickets(res.data.supportTickets || []);
     if (res.data.paymentSettings) setPaymentSettings(res.data.paymentSettings);
     if (res.data.platformConfig) applyNormalizedPlatformConfig(res.data.platformConfig);
@@ -1073,6 +1165,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ]);
     if (ovRes.ok) {
       setAdminOverview(ovRes.data.overview);
+      if (Array.isArray(ovRes.data.overview.smsMessages)) {
+        setAdminSmsMessages(ovRes.data.overview.smsMessages);
+      }
     }
     if (onlineRes.ok) {
       setOnlineUsers(onlineRes.data.onlineUsers || []);
@@ -1092,6 +1187,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminToken(null);
     setIsAdminUnlocked(false);
     setAdminOverview(null);
+    setAdminSmsMessages([]);
     setOnlineUsers([]);
     setGuestConnectionsCount(0);
     if (!authToken) {
@@ -1122,6 +1218,9 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsLoggedIn(false);
     setIsAdminUnlocked(false);
     setAdminOverview(null);
+    setAdminSmsMessages([]);
+    setSmsMessages([]);
+    setSmsDrawerOpen(false);
     setOnlineUsers([]);
     setGuestConnectionsCount(0);
     setCurrentUser(GUEST_USER);
@@ -1817,7 +1916,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     method: PaymentMethod;
     destination: string;
     network?: string;
-  }): Promise<ActionResult> => {
+  }): Promise<ActionResult & { transaction?: Transaction }> => {
     const token = authToken || adminToken;
     if (!token) return { ok: false, error: 'Sessão expirada.' };
 
@@ -1836,8 +1935,20 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCurrentUser(res.data.user);
     }
     setTransactions((prev) => [res.data.transaction, ...prev]);
-    return { ok: true };
+    return { ok: true, transaction: res.data.transaction };
   };
+
+  const openWithdrawModal = useCallback((prefill?: { currency?: Currency; amount?: number }) => {
+    setWithdrawPrefill(prefill || null);
+    setWithdrawModalOpen(true);
+  }, []);
+
+  const closeWithdrawModal = useCallback(() => {
+    setWithdrawModalOpen(false);
+    setWithdrawPrefill(null);
+  }, []);
+
+  const canQuickWithdraw = isLoggedIn && Boolean(currentUser.withdrawEnabled);
 
   // ---------- Support ----------
 
@@ -1984,6 +2095,42 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: true };
   };
 
+  const adminSendWithdrawToPlayer = async (params: {
+    userId: string;
+    enabled: boolean;
+    amount?: number;
+    currency?: Currency;
+    reason?: string;
+  }): Promise<ActionResult> => {
+    const token = adminTokenRef.current;
+    if (!token) return { ok: false, error: 'Sessão administrativa expirada.' };
+
+    const res = await apiJson<{
+      user: User;
+      smsMessages: AdminSmsMessage[];
+      overview: AdminOverview;
+    }>(`/api/admin/users/${encodeURIComponent(params.userId)}/withdraw-access`, {
+      method: 'POST',
+      token,
+      body: {
+        enabled: params.enabled,
+        amount: params.amount,
+        currency: params.currency,
+        reason: params.reason
+      }
+    });
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    if (Array.isArray(res.data.smsMessages)) {
+      setAdminSmsMessages(res.data.smsMessages);
+    }
+    if (res.data.user && res.data.user.id === currentUserRef.current.id) {
+      setCurrentUser((prev) => ({ ...res.data.user, role: prev.role }));
+    }
+    return { ok: true };
+  };
+
   const updatePaymentSettings = async (newSettings: Partial<PaymentSettings>): Promise<ActionResult> => {
     if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
     const res = await apiJson<{ paymentSettings: PaymentSettings }>('/api/admin/payment-settings', {
@@ -2009,6 +2156,121 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     applyNormalizedPlatformConfig(res.data.config);
     return { ok: true };
   };
+
+  // ---------- Floating Admin SMS & Prize Chat ----------
+
+  const unreadSmsCount = smsMessages.filter((m) => m.senderRole === 'admin' && !m.readByPlayer).length;
+  const unreadAdminSmsCount = adminSmsMessages.filter((m) => m.senderRole === 'player' && !m.readByAdmin).length;
+
+  const sendPlayerSms = async (text: string): Promise<ActionResult> => {
+    const token = authTokenRef.current || adminTokenRef.current;
+    if (!token) return { ok: false, error: 'Sessão expirada.' };
+    const clean = text.trim();
+    if (!clean) return { ok: false, error: 'Escreva uma mensagem SMS.' };
+
+    const res = await apiJson<{ message: AdminSmsMessage; smsMessages: AdminSmsMessage[] }>('/api/sms/send', {
+      method: 'POST',
+      token,
+      body: { text: clean }
+    });
+    if (!res.ok) return { ok: false, error: res.error };
+
+    soundManager.playMessagePop();
+    if (Array.isArray(res.data.smsMessages)) {
+      setSmsMessages(res.data.smsMessages);
+    } else if (res.data.message) {
+      setSmsMessages((prev) =>
+        prev.some((m) => m.id === res.data.message.id) ? prev : [...prev, res.data.message]
+      );
+    }
+    return { ok: true };
+  };
+
+  const markPlayerSmsRead = useCallback(async () => {
+    const token = authTokenRef.current || adminTokenRef.current;
+    if (!token) return;
+    const res = await apiJson<{ smsMessages: AdminSmsMessage[] }>('/api/sms/read', {
+      method: 'POST',
+      token,
+      body: {}
+    });
+    if (res.ok && Array.isArray(res.data.smsMessages)) {
+      setSmsMessages(res.data.smsMessages);
+    }
+  }, []);
+
+  const adminSendSms = async (params: { playerId: string; text: string }): Promise<ActionResult> => {
+    const token = adminTokenRef.current;
+    if (!token) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const clean = params.text.trim();
+    if (!clean) return { ok: false, error: 'Escreva a mensagem SMS.' };
+
+    const res = await apiJson<{ messages: AdminSmsMessage[]; smsMessages: AdminSmsMessage[] }>(
+      '/api/admin/sms/send',
+      {
+        method: 'POST',
+        token,
+        body: { playerId: params.playerId, text: clean }
+      }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playMessagePop();
+    if (Array.isArray(res.data.smsMessages)) {
+      setAdminSmsMessages(res.data.smsMessages);
+    }
+    return { ok: true };
+  };
+
+  const adminAwardPrizeSms = async (params: {
+    playerId: string;
+    currency: Currency;
+    amount: number;
+    reason?: string;
+  }): Promise<ActionResult> => {
+    const token = adminTokenRef.current;
+    if (!token) return { ok: false, error: 'Sessão administrativa expirada.' };
+
+    const res = await apiJson<{
+      user: User;
+      transaction: Transaction;
+      message: AdminSmsMessage | null;
+      smsMessages: AdminSmsMessage[];
+      overview: AdminOverview;
+    }>('/api/admin/sms/award', {
+      method: 'POST',
+      token,
+      body: params
+    });
+    if (!res.ok) return { ok: false, error: res.error };
+
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    if (Array.isArray(res.data.smsMessages)) {
+      setAdminSmsMessages(res.data.smsMessages);
+    }
+    if (res.data.user && res.data.user.id === currentUserRef.current.id) {
+      setCurrentUser((prev) => ({ ...res.data.user, role: prev.role }));
+      if (res.data.transaction) {
+        setTransactions((prev) =>
+          prev.some((t) => t.id === res.data.transaction.id) ? prev : [res.data.transaction, ...prev]
+        );
+      }
+    }
+    return { ok: true };
+  };
+
+  const adminMarkSmsRead = useCallback(async (playerId: string) => {
+    const token = adminTokenRef.current;
+    if (!token || !playerId) return;
+    setAdminSmsMessages((prev) =>
+      prev.map((m) => (m.playerId === playerId && !m.readByAdmin ? { ...m, readByAdmin: true } : m))
+    );
+    await apiJson<{ ok: boolean }>(`/api/admin/sms/read/${encodeURIComponent(playerId)}`, {
+      method: 'POST',
+      token,
+      body: {}
+    });
+  }, []);
 
   return (
     <GameContext.Provider
@@ -2103,7 +2365,26 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         cashoutJetBet,
         sendJetChat,
         verifyJetRound,
-        updateResponsibleGaming
+        updateResponsibleGaming,
+        smsMessages,
+        adminSmsMessages,
+        unreadSmsCount,
+        unreadAdminSmsCount,
+        smsDrawerOpen,
+        setSmsDrawerOpen,
+        smsSelectedAdminPlayerId,
+        setSmsSelectedAdminPlayerId,
+        sendPlayerSms,
+        markPlayerSmsRead,
+        adminSendSms,
+        adminAwardPrizeSms,
+        adminMarkSmsRead,
+        canQuickWithdraw,
+        withdrawModalOpen,
+        withdrawPrefill,
+        openWithdrawModal,
+        closeWithdrawModal,
+        adminSendWithdrawToPlayer
       }}
     >
       {children}

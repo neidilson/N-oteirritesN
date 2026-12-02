@@ -15,7 +15,8 @@ import {
   KeyRound,
   Wifi,
   Bot,
-  Plane
+  Plane,
+  Banknote
 } from 'lucide-react';
 import { EditProfileModal } from './EditProfileModal';
 import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
@@ -33,7 +34,9 @@ export const DashboardView: React.FC = () => {
     roomError,
     clearRoomError,
     walletMode,
-    setWalletMode
+    setWalletMode,
+    canQuickWithdraw,
+    openWithdrawModal
   } = useGame();
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [inviteCodeInput, setInviteCodeInput] = useState('');
@@ -136,6 +139,16 @@ export const DashboardView: React.FC = () => {
                 >
                   Depositar (BFA / Express)
                 </button>
+                {canQuickWithdraw && (
+                  <button
+                    type="button"
+                    onClick={() => openWithdrawModal()}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-yellow-500 text-black font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 hover:brightness-110 active:scale-95 transition-all"
+                  >
+                    <Banknote className="w-4 h-4" />
+                    Sacar Valor
+                  </button>
+                )}
               </div>
             </div>
           </div>

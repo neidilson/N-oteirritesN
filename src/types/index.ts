@@ -56,6 +56,7 @@ export interface User {
   isIdentityVerified: boolean;
   isAgeVerified: boolean;
   isSuspended: boolean;
+  withdrawEnabled?: boolean;
   botDifficulty?: BotDifficulty;
   createdAt: string;
 }
@@ -396,6 +397,7 @@ export interface AdminPlayerSummary {
   wins: number;
   losses: number;
   isSuspended: boolean;
+  withdrawEnabled?: boolean;
   botDifficulty?: BotDifficulty;
   createdAt: string;
 }
@@ -413,6 +415,25 @@ export interface AdminOverview {
   transactions: Transaction[];
   supportTickets: SupportTicket[];
   matchHistory: MatchHistoryEntry[];
+  smsMessages?: AdminSmsMessage[];
+}
+
+export type AdminSmsKind = 'sms' | 'prize' | 'broadcast';
+
+export interface AdminSmsMessage {
+  id: string;
+  playerId: string;
+  playerName: string;
+  senderRole: 'admin' | 'player';
+  senderName: string;
+  text: string;
+  kind: AdminSmsKind;
+  prizeAmount?: number;
+  prizeCurrency?: Currency;
+  readByPlayer: boolean;
+  readByAdmin: boolean;
+  createdAt: string;
+  createdAtIso: string;
 }
 
 export type NotificationType = 'bonus' | 'deposit' | 'withdraw' | 'invite' | 'system';
