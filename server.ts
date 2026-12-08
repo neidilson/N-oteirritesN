@@ -2248,6 +2248,91 @@ async function startServer() {
     }
   });
 
+  // ---------- RPG Collectible Items & Avatar Endpoints ----------
+  app.get('/api/items/catalog', (_req, res) => {
+    res.json({ items: db.getCollectibleCatalog() });
+  });
+
+  app.post('/api/users/avatar', requireUser, async (req: AuthedRequest, res) => {
+    try {
+      const { equippedItems, clothingColor, savedLooks } = req.body || {};
+      const result = await db.updateUserAvatarEquipment(
+        req.session!.userId,
+        equippedItems,
+        clothingColor,
+        savedLooks
+      );
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      await pushUserSync(result.user.id);
+      res.json({ user: result.user });
+    } catch (err) {
+      console.error('[N – API] POST /api/users/avatar error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar avatar e equipamento.' });
+    }
+  });
+
+  app.post('/api/items/unlock', requireUser, async (req: AuthedRequest, res) => {
+    try {
+      const { itemId } = req.body || {};
+      const result = await db.unlockCollectibleItem(req.session!.userId, String(itemId || ''));
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      await pushUserSync(result.user.id);
+      res.json({ user: result.user, status: result.status });
+    } catch (err) {
+      console.error('[N – API] POST /api/items/unlock error:', err);
+      res.status(500).json({ error: 'Erro ao desbloquear item.' });
+    }
+  });
+
+  app.post('/api/admin/items/approve', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const { userId, itemId, approve } = req.body || {};
+      const result = await db.adminApproveItemRequest(
+        req.session!.userId,
+        String(userId || ''),
+        String(itemId || ''),
+        Boolean(approve)
+      );
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      await pushUserSync(userId);
+      broadcastAdminRefresh();
+      res.json({ user: result.user });
+    } catch (err) {
+      console.error('[N – API] POST /api/admin/items/approve error:', err);
+      res.status(500).json({ error: 'Erro ao aprovar pedido de item.' });
+    }
+  });
+
+  app.post('/api/admin/items/grant', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const { userId, itemId } = req.body || {};
+      const result = await db.adminGrantCollectibleItem(
+        req.session!.userId,
+        String(userId || ''),
+        String(itemId || '')
+      );
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      await pushUserSync(userId);
+      broadcastAdminRefresh();
+      res.json({ user: result.user });
+    } catch (err) {
+      console.error('[N – API] POST /api/admin/items/grant error:', err);
+      res.status(500).json({ error: 'Erro ao atribuir item.' });
+    }
+  });
+
   // ---------- Palanca Jet (Server-Authoritative Crash Endpoints) ----------
   app.get('/api/jet/state', (_req, res) => {
     res.json({ state: jetManager.getPublicState(), jetConfig: platformConfig.jetConfig });

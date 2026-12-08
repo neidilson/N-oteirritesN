@@ -105,6 +105,15 @@ export const Navbar: React.FC = () => {
               Ranking
             </button>
             <button
+              onClick={() => setActiveTab('inventory')}
+              className={`flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                activeTab === 'inventory' ? 'text-yellow-400 font-semibold' : 'text-neutral-300 hover:text-white'
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+              Inventário & Avatar
+            </button>
+            <button
               onClick={() => setActiveTab('support')}
               className={`flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 activeTab === 'support' ? 'text-yellow-400 font-semibold' : 'text-neutral-300 hover:text-white'

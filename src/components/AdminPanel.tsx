@@ -38,7 +38,8 @@ import {
   Calendar,
   History,
   ExternalLink,
-  ShieldCheck
+  ShieldCheck,
+  Sparkles
 } from 'lucide-react';
 import {
   Transaction,
@@ -53,6 +54,7 @@ import { COLOR_HEX } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
 import { resolvePlayerAvatar } from '../utils/avatarHelper';
+import { AdminItemsTab } from './AdminItemsTab';
 
 const ALL_PLAYER_CATEGORIES: PlayerCategory[] = [
   'Bronze',
@@ -145,7 +147,7 @@ export const AdminPanel: React.FC = () => {
     setSmsDrawerOpen
   } = useGame();
 
-  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'deposits2026' | 'bonus' | 'sms' | 'treasury' | 'rooms' | 'matches' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
+  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'deposits2026' | 'bonus' | 'sms' | 'treasury' | 'rooms' | 'matches' | 'support' | 'payments' | 'rules' | 'jet' | 'items'>('kpis');
   const [searchTerm, setSearchTerm] = useState('');
   const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [adminReplyText, setAdminReplyText] = useState('');
@@ -905,7 +907,8 @@ export const AdminPanel: React.FC = () => {
           { id: 'support', label: `F. Mensagens Suporte (${allTickets.length})`, icon: MessageSquare },
           { id: 'payments', label: 'G. Formas de Pagamento (IBAN/MCX)', icon: CreditCard },
           { id: 'rules', label: 'H. Taxas & Tabuleiros', icon: Percent },
-          { id: 'jet', label: 'I. Palanca Jet & RTP', icon: Plane }
+          { id: 'jet', label: 'I. Palanca Jet & RTP', icon: Plane },
+          { id: 'items', label: '🎁 Itens & Avatares RPG', icon: Sparkles }
         ].map((tab) => {
           const Icon = tab.icon;
           return (
@@ -4275,6 +4278,13 @@ export const AdminPanel: React.FC = () => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* ITEMS & AVATARS TAB */}
+      {adminTab === 'items' && (
+        <div className="space-y-6">
+          <AdminItemsTab />
         </div>
       )}
 

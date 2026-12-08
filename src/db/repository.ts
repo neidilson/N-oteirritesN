@@ -12,8 +12,12 @@ import type {
   BoardThemeId,
   BotDifficulty,
   CategoryChangeLog,
+  AvatarEquipment,
+  CollectibleItem,
   Currency,
   EarningsAdjustmentLog,
+  InventoryItemRecord,
+  ItemGrantLog,
   MatchHistoryEntry,
   MatchHistoryPlayer,
   NotificationType,
@@ -32,6 +36,7 @@ import type {
   PushSubscriptionRecord,
   RankingPlayer,
   Room,
+  SavedLook,
   SupportMessage,
   SupportTicket,
   ThemeGrantLog,
@@ -99,6 +104,233 @@ const PREMIUM_BOARD_THEME_NAMES: Record<Exclude<BoardThemeId, 'classic'>, string
 const MAX_WITHDRAW_GRANT_MS = 24 * 60 * 60 * 1000;
 const JONILSON_COMPLIANCE_KEY = 'jonilson_compliance_2026_v1';
 const JONILSON_BALANCE_COMPLIANCE_KEY = 'jonilson_balance_compliance_2026_v2';
+
+const DEFAULT_COLLECTIBLE_ITEMS: CollectibleItem[] = [
+  {
+    id: 'item_med_sword',
+    name: 'Espada do Cavaleiro',
+    category: 'arma',
+    rarity: 'raro',
+    theme: 'kingdoms',
+    iconSymbol: '🗡️',
+    strength: 15,
+    visualLuck: 5,
+    prestige: 10,
+    wealth: 20,
+    prizeBonusPercent: 0.5,
+    unlockType: 'milestone_wins',
+    unlockValue: 10,
+    isActive: true
+  },
+  {
+    id: 'item_med_armor',
+    name: 'Armadura de Aço Real',
+    category: 'roupa',
+    rarity: 'epico',
+    theme: 'kingdoms',
+    iconSymbol: '🛡️',
+    strength: 30,
+    visualLuck: 10,
+    prestige: 25,
+    wealth: 50,
+    prizeBonusPercent: 1.0,
+    unlockType: 'milestone_wins',
+    unlockValue: 25,
+    isActive: true
+  },
+  {
+    id: 'item_med_crown',
+    name: 'Coroa do Rei Arthur',
+    category: 'cabeca',
+    rarity: 'lendario',
+    theme: 'kingdoms',
+    iconSymbol: '👑',
+    strength: 50,
+    visualLuck: 25,
+    prestige: 60,
+    wealth: 150,
+    prizeBonusPercent: 2.0,
+    unlockType: 'admin_only',
+    unlockValue: 0,
+    isActive: true
+  },
+  {
+    id: 'item_med_dice',
+    name: 'Dado Dourado do Reino',
+    category: 'dado',
+    rarity: 'raro',
+    theme: 'kingdoms',
+    iconSymbol: '🎲',
+    strength: 10,
+    visualLuck: 20,
+    prestige: 15,
+    wealth: 30,
+    prizeBonusPercent: 0.5,
+    unlockType: 'milestone_wins',
+    unlockValue: 15,
+    isActive: true
+  },
+  {
+    id: 'item_foot_boots',
+    name: 'Chuteiras de Ouro',
+    category: 'calcado',
+    rarity: 'raro',
+    theme: 'football',
+    iconSymbol: '⚽',
+    strength: 12,
+    visualLuck: 18,
+    prestige: 15,
+    wealth: 25,
+    prizeBonusPercent: 0.5,
+    unlockType: 'milestone_wins',
+    unlockValue: 10,
+    isActive: true
+  },
+  {
+    id: 'item_foot_shirt',
+    name: 'Camisola 10 Estrela',
+    category: 'roupa',
+    rarity: 'comum',
+    theme: 'football',
+    iconSymbol: '👕',
+    strength: 5,
+    visualLuck: 5,
+    prestige: 10,
+    wealth: 10,
+    prizeBonusPercent: 0.2,
+    unlockType: 'milestone_wins',
+    unlockValue: 5,
+    isActive: true
+  },
+  {
+    id: 'item_foot_trophy',
+    name: 'Troféu da Champions',
+    category: 'acessorio',
+    rarity: 'lendario',
+    theme: 'football',
+    iconSymbol: '🏆',
+    strength: 40,
+    visualLuck: 30,
+    prestige: 80,
+    wealth: 200,
+    prizeBonusPercent: 2.0,
+    unlockType: 'admin_only',
+    unlockValue: 0,
+    isActive: true
+  },
+  {
+    id: 'item_cyber_katana',
+    name: 'Katana Laser',
+    category: 'arma',
+    rarity: 'lendario',
+    theme: 'future',
+    iconSymbol: '⚡',
+    strength: 55,
+    visualLuck: 20,
+    prestige: 70,
+    wealth: 180,
+    prizeBonusPercent: 2.0,
+    unlockType: 'admin_only',
+    unlockValue: 0,
+    isActive: true
+  },
+  {
+    id: 'item_cyber_armor',
+    name: 'Armadura Holográfica',
+    category: 'roupa',
+    rarity: 'epico',
+    theme: 'future',
+    iconSymbol: '🦾',
+    strength: 35,
+    visualLuck: 15,
+    prestige: 40,
+    wealth: 90,
+    prizeBonusPercent: 1.0,
+    unlockType: 'milestone_wins',
+    unlockValue: 30,
+    isActive: true
+  },
+  {
+    id: 'item_cyber_dice',
+    name: 'Dado Ciberespaço',
+    category: 'dado',
+    rarity: 'epico',
+    theme: 'future',
+    iconSymbol: '🔮',
+    strength: 15,
+    visualLuck: 35,
+    prestige: 30,
+    wealth: 60,
+    prizeBonusPercent: 1.0,
+    unlockType: 'milestone_wins',
+    unlockValue: 20,
+    isActive: true
+  },
+  {
+    id: 'item_gang_chain',
+    name: 'Corrente de Ouro Pesada',
+    category: 'acessorio',
+    rarity: 'raro',
+    theme: 'gang',
+    iconSymbol: '🪙',
+    strength: 10,
+    visualLuck: 25,
+    prestige: 30,
+    wealth: 80,
+    prizeBonusPercent: 0.8,
+    unlockType: 'milestone_wins',
+    unlockValue: 15,
+    isActive: true
+  },
+  {
+    id: 'item_gang_jacket',
+    name: 'Casaco de Couro Urbano',
+    category: 'roupa',
+    rarity: 'comum',
+    theme: 'gang',
+    iconSymbol: '🧥',
+    strength: 8,
+    visualLuck: 10,
+    prestige: 12,
+    wealth: 20,
+    prizeBonusPercent: 0.3,
+    unlockType: 'milestone_wins',
+    unlockValue: 5,
+    isActive: true
+  },
+  {
+    id: 'item_egypt_scepter',
+    name: 'Cetro de Anúbis',
+    category: 'arma',
+    rarity: 'mitico',
+    theme: 'egyptian',
+    iconSymbol: '🔱',
+    strength: 90,
+    visualLuck: 50,
+    prestige: 150,
+    wealth: 500,
+    prizeBonusPercent: 3.0,
+    unlockType: 'admin_only',
+    unlockValue: 0,
+    isActive: true
+  },
+  {
+    id: 'item_egypt_mask',
+    name: 'Coroa de Ouro Faraónica',
+    category: 'cabeca',
+    rarity: 'mitico',
+    theme: 'egyptian',
+    iconSymbol: '👑',
+    strength: 80,
+    visualLuck: 60,
+    prestige: 200,
+    wealth: 600,
+    prizeBonusPercent: 3.0,
+    unlockType: 'admin_only',
+    unlockValue: 0,
+    isActive: true
+  }
+];
 
 const ADMIN_PIN = (process.env.ADMIN_PIN || '123456').trim();
 const SESSION_SECRET =
@@ -305,6 +537,7 @@ class DatabaseRepository {
   private memCategoryHistory: CategoryChangeLog[] = [];
   private memEarningsAdjustments: EarningsAdjustmentLog[] = [];
   private memThemeGrantHistory: ThemeGrantLog[] = [];
+  private memItemGrantHistory: ItemGrantLog[] = [];
   private memAppliedMigrations = new Set<string>();
   private memJetRounds: StoredJetRound[] = [];
   private memJetBets = new Map<string, StoredJetBet>();
@@ -478,11 +711,27 @@ class DatabaseRepository {
         total_lost_usdt NUMERIC(18, 4) NOT NULL DEFAULT 0,
         unlocked_themes JSONB NOT NULL DEFAULT '["classic"]'::jsonb,
         selected_theme TEXT NOT NULL DEFAULT 'classic',
+        equipped_items JSONB,
+        clothing_color TEXT,
+        saved_looks JSONB,
+        inventory JSONB,
         is_identity_verified BOOLEAN NOT NULL DEFAULT true,
         is_age_verified BOOLEAN NOT NULL DEFAULT true,
         is_suspended BOOLEAN NOT NULL DEFAULT false,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS item_grant_history (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_name TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        item_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        granted_by TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
       CREATE TABLE IF NOT EXISTS transactions (
@@ -808,6 +1057,19 @@ class DatabaseRepository {
           ? Number(row.original_wins)
           : null,
       botDifficulty: row.bot_difficulty === 'hard' ? 'hard' : 'medium',
+      equippedItems: (row.equipped_items as AvatarEquipment) || {
+        cabeca: null,
+        roupa: null,
+        calcado: null,
+        arma: null,
+        costas: null,
+        acessorio: null,
+        dado: null,
+        dinheiro: null
+      },
+      clothingColor: String(row.clothing_color || '#ef4444'),
+      savedLooks: Array.isArray(row.saved_looks) ? (row.saved_looks as SavedLook[]) : [],
+      inventory: Array.isArray(row.inventory) ? (row.inventory as InventoryItemRecord[]) : [],
       createdAt: formatDatePtAo(row.created_at as string | Date)
     };
   }
@@ -5929,6 +6191,172 @@ class DatabaseRepository {
     } finally {
       client.release();
     }
+  }
+
+  getCollectibleCatalog(): CollectibleItem[] {
+    return DEFAULT_COLLECTIBLE_ITEMS;
+  }
+
+  async updateUserAvatarEquipment(
+    userId: string,
+    equippedItems: AvatarEquipment,
+    clothingColor: string,
+    savedLooks: SavedLook[]
+  ): Promise<{ ok: true; user: User } | { ok: false; error: string }> {
+    const existing = await this.getUserById(userId);
+    if (!existing) return { ok: false, error: 'Utilizador não encontrado.' };
+
+    if (!this.pool) {
+      const stored = this.memUsers.get(userId);
+      if (!stored) return { ok: false, error: 'Utilizador não encontrado.' };
+      stored.equippedItems = equippedItems;
+      stored.clothingColor = clothingColor;
+      stored.savedLooks = savedLooks;
+      return { ok: true, user: this.sanitizeUser(stored) };
+    }
+
+    const res = await this.pool.query(
+      `UPDATE users
+       SET equipped_items = $2::jsonb,
+           clothing_color = $3,
+           saved_looks = $4::jsonb,
+           updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [userId, JSON.stringify(equippedItems), clothingColor, JSON.stringify(savedLooks)]
+    );
+    if (!res.rows[0]) return { ok: false, error: 'Erro ao atualizar avatar.' };
+    return { ok: true, user: this.mapUserRow(res.rows[0]) };
+  }
+
+  async unlockCollectibleItem(
+    userId: string,
+    itemId: string
+  ): Promise<{ ok: true; user: User; status: 'UNLOCKED' | 'PENDING_APPROVAL' } | { ok: false; error: string }> {
+    const existing = await this.getUserById(userId);
+    if (!existing) return { ok: false, error: 'Utilizador não encontrado.' };
+
+    const item = DEFAULT_COLLECTIBLE_ITEMS.find((i) => i.id === itemId);
+    if (!item) return { ok: false, error: 'Item não encontrado.' };
+
+    const inventory = [...(existing.inventory || [])];
+    const foundIdx = inventory.findIndex((i) => i.itemId === itemId);
+
+    let targetStatus: 'UNLOCKED' | 'PENDING_APPROVAL' = 'UNLOCKED';
+    if (item.unlockType === 'admin_only' || item.rarity === 'epico' || item.rarity === 'lendario' || item.rarity === 'mitico') {
+      targetStatus = 'PENDING_APPROVAL';
+    } else if (item.unlockType === 'milestone_wins') {
+      if ((existing.wins || 0) < item.unlockValue) {
+        return { ok: false, error: `Requer ${item.unlockValue} vitórias válidas para desbloquear automaticamente.` };
+      }
+      targetStatus = 'UNLOCKED';
+    }
+
+    if (foundIdx !== -1) {
+      if (inventory[foundIdx].status === 'UNLOCKED') {
+        return { ok: true, user: existing, status: 'UNLOCKED' };
+      }
+      inventory[foundIdx].status = targetStatus;
+    } else {
+      inventory.push({
+        itemId,
+        status: targetStatus,
+        acquiredAt: new Date().toLocaleString('pt-AO')
+      });
+    }
+
+    if (!this.pool) {
+      const stored = this.memUsers.get(userId);
+      if (stored) {
+        stored.inventory = inventory;
+        return { ok: true, user: this.sanitizeUser(stored), status: targetStatus };
+      }
+      return { ok: false, error: 'Utilizador não encontrado.' };
+    }
+
+    const res = await this.pool.query(
+      `UPDATE users SET inventory = $2::jsonb, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [userId, JSON.stringify(inventory)]
+    );
+    if (!res.rows[0]) return { ok: false, error: 'Erro ao atualizar inventário.' };
+    return { ok: true, user: this.mapUserRow(res.rows[0]), status: targetStatus };
+  }
+
+  async adminApproveItemRequest(
+    adminUserId: string,
+    targetUserId: string,
+    itemId: string,
+    approve: boolean
+  ): Promise<{ ok: true; user: User } | { ok: false; error: string }> {
+    const target = await this.getUserById(targetUserId);
+    if (!target) return { ok: false, error: 'Jogador não encontrado.' };
+
+    const item = DEFAULT_COLLECTIBLE_ITEMS.find((i) => i.id === itemId);
+    const inventory = [...(target.inventory || [])];
+    const idx = inventory.findIndex((i) => i.itemId === itemId);
+
+    if (approve) {
+      if (idx !== -1) {
+        inventory[idx].status = 'UNLOCKED';
+      } else {
+        inventory.push({ itemId, status: 'UNLOCKED', acquiredAt: new Date().toLocaleString('pt-AO') });
+      }
+    } else {
+      if (idx !== -1) {
+        inventory.splice(idx, 1);
+      }
+    }
+
+    if (!this.pool) {
+      const stored = this.memUsers.get(targetUserId);
+      if (stored) {
+        stored.inventory = inventory;
+        this.memItemGrantHistory.push({
+          id: `ihist_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          userId: targetUserId,
+          userName: target.name,
+          itemId,
+          itemName: item?.name || itemId,
+          action: approve ? 'APPROVE' : 'REJECT',
+          grantedBy: 'Administrador N',
+          reason: approve ? 'Aprovação de pedido de item' : 'Rejeição de pedido de item',
+          createdAt: formatDatePtAo(new Date()),
+          createdAtIso: new Date().toISOString()
+        });
+        return { ok: true, user: this.sanitizeUser(stored) };
+      }
+      return { ok: false, error: 'Jogador não encontrado.' };
+    }
+
+    const res = await this.pool.query(
+      `UPDATE users SET inventory = $2::jsonb, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [targetUserId, JSON.stringify(inventory)]
+    );
+    if (!res.rows[0]) return { ok: false, error: 'Erro ao atualizar inventário.' };
+
+    await this.pool.query(
+      `INSERT INTO item_grant_history (id, user_id, user_name, item_id, item_name, action, granted_by, reason)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        `ihist_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        targetUserId,
+        target.name,
+        itemId,
+        item?.name || itemId,
+        approve ? 'APPROVE' : 'REJECT',
+        'Administrador N',
+        approve ? 'Aprovação de pedido de item' : 'Rejeição de pedido de item'
+      ]
+    );
+
+    return { ok: true, user: this.mapUserRow(res.rows[0]) };
+  }
+
+  async adminGrantCollectibleItem(
+    adminUserId: string,
+    targetUserId: string,
+    itemId: string
+  ): Promise<{ ok: true; user: User } | { ok: false; error: string }> {
+    return this.adminApproveItemRequest(adminUserId, targetUserId, itemId, true);
   }
 }
 

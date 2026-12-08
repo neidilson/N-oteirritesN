@@ -21,7 +21,10 @@ import {
   BotDifficulty,
   OnlineUserPresence,
   AdminSmsMessage,
-  PlayerCategory
+  PlayerCategory,
+  CollectibleItem,
+  AvatarEquipment,
+  SavedLook
 } from '../types';
 import { soundManager } from '../utils/soundEffects';
 import { getNextPosition, LUDO_MIN_BET_KZ, LUDO_MIN_BET_USDT } from '../utils/ludoRules';
@@ -29,7 +32,7 @@ import { BOARD_THEMES } from '../utils/boardThemes';
 import { getBaseCaptureSkill } from '../utils/captureSkills';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
 
-export type ActiveTab = 'dashboard' | 'game' | 'rooms' | 'jet' | 'wallet' | 'ranking' | 'support' | 'admin';
+export type ActiveTab = 'dashboard' | 'game' | 'rooms' | 'jet' | 'wallet' | 'ranking' | 'support' | 'admin' | 'inventory';
 
 export interface ActionResult {
   ok: boolean;

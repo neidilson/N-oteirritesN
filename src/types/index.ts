@@ -26,6 +26,63 @@ export type BoardThemeId =
   | 'gang'
   | 'egyptian';
 
+export type ItemCategory =
+  | 'cabeca'
+  | 'roupa'
+  | 'calcado'
+  | 'arma'
+  | 'costas'
+  | 'acessorio'
+  | 'dado'
+  | 'dinheiro';
+
+export type ItemRarity = 'comum' | 'raro' | 'epico' | 'lendario' | 'mitico';
+
+export interface CollectibleItem {
+  id: string;
+  name: string;
+  category: ItemCategory;
+  rarity: ItemRarity;
+  theme: BoardThemeId;
+  iconSymbol: string; // emoji or short icon code
+  strength: number;
+  visualLuck: number;
+  prestige: number;
+  wealth: number;
+  prizeBonusPercent: number; // e.g. 0.5 for 0.5%
+  unlockType: 'milestone_wins' | 'milestone_matches' | 'admin_only' | 'default';
+  unlockValue: number;
+  isActive: boolean;
+}
+
+export type AvatarEquipment = Record<ItemCategory, string | null>;
+
+export interface SavedLook {
+  id: string;
+  name: string;
+  equipped: AvatarEquipment;
+  color: string;
+}
+
+export interface InventoryItemRecord {
+  itemId: string;
+  status: 'UNLOCKED' | 'PENDING_APPROVAL';
+  acquiredAt: string;
+}
+
+export interface ItemGrantLog {
+  id: string;
+  userId: string;
+  userName: string;
+  itemId: string;
+  itemName: string;
+  action: 'GRANT' | 'REVOKE' | 'APPROVE' | 'REJECT';
+  grantedBy: string;
+  reason: string;
+  createdAt: string;
+  createdAtIso?: string;
+}
+
 export interface User {
   id: string;
   name: string;
@@ -53,6 +110,10 @@ export interface User {
   totalLostUsdt: number;
   unlockedThemes?: BoardThemeId[];
   selectedTheme?: BoardThemeId;
+  equippedItems?: AvatarEquipment;
+  clothingColor?: string;
+  savedLooks?: SavedLook[];
+  inventory?: InventoryItemRecord[];
   isIdentityVerified: boolean;
   isAgeVerified: boolean;
   isSuspended: boolean;
@@ -498,6 +559,8 @@ export interface AdminOverview {
   categoryHistory?: CategoryChangeLog[];
   earningsAdjustments?: EarningsAdjustmentLog[];
   themeGrantHistory?: ThemeGrantLog[];
+  collectibleItems?: CollectibleItem[];
+  itemGrantHistory?: ItemGrantLog[];
   smsMessages?: AdminSmsMessage[];
 }
 

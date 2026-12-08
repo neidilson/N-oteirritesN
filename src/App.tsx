@@ -14,6 +14,7 @@ import { RankingView } from './components/RankingView';
 import { SupportView } from './components/SupportView';
 import { AdminPanel } from './components/AdminPanel';
 import { PalancaJetView } from './components/PalancaJetView';
+import { InventoryView } from './components/InventoryView';
 import { AuthView } from './components/AuthView';
 import { FloatingSmsBox } from './components/FloatingSmsBox';
 import { WithdrawModal } from './components/WithdrawModal';
@@ -174,6 +175,7 @@ function MainLayout() {
         {activeTab === 'game' && <LudoBoard />}
         {activeTab === 'rooms' && <RoomsView />}
         {activeTab === 'jet' && <PalancaJetView />}
+        {activeTab === 'inventory' && <InventoryView />}
         {activeTab === 'wallet' && <WalletView />}
         {activeTab === 'ranking' && <RankingView />}
         {activeTab === 'support' && <SupportView />}
