@@ -15,6 +15,10 @@ export const COLOR_START_CELL: Record<PlayerColor, number> = {
   blue: 39
 };
 
+// Mandatory minimum Ludo wagers
+export const LUDO_MIN_BET_KZ = 300;
+export const LUDO_MIN_BET_USDT = 1;
+
 // Safe squares where captures cannot happen (start cells + safe stars)
 export const SAFE_CELLS = new Set<number>([0, 8, 13, 21, 26, 34, 39, 47]);
 

@@ -57,6 +57,12 @@ export interface User {
   isAgeVerified: boolean;
   isSuspended: boolean;
   withdrawEnabled?: boolean;
+  withdrawAllowedAmount?: number | null;
+  withdrawAllowedCurrency?: Currency | null;
+  withdrawGrantedAt?: string | null;
+  withdrawExpiresAt?: string | null;
+  originalEarnedKz?: number | null;
+  originalWins?: number | null;
   botDifficulty?: BotDifficulty;
   createdAt: string;
 }
@@ -132,6 +138,18 @@ export interface ChatMessage {
   isSystem?: boolean;
 }
 
+export interface RoomPauseState {
+  isPaused: boolean;
+  pausedByUserId?: string | null;
+  pausedByName?: string | null;
+  pausedAtIso?: string | null;
+  pausedAtMs?: number | null;
+  expiresAtMs?: number | null;
+  maxPauseDurationMs?: number | null;
+  maxPausesPerPlayer?: number | null;
+  pauseCounts: Record<string, number>;
+}
+
 export interface Room {
   id: string;
   code: string;
@@ -146,11 +164,13 @@ export interface Room {
   commissionPercent?: number;
   isPrivate: boolean;
   isDemo?: boolean;
+  stakesDebited?: boolean;
   boardTheme?: BoardThemeId;
   botDifficulty?: BotDifficulty;
   status: RoomStatus;
   players: PlayerSlot[];
   boardState: GameBoardState;
+  pauseState?: RoomPauseState | null;
   chat: ChatMessage[];
   createdAt: string;
 }
@@ -205,6 +225,7 @@ export interface Transaction {
   reason?: string;
   grantedBy?: string;
   createdAt: string;
+  createdAtIso?: string;
   updatedAt?: string;
 }
 
@@ -362,6 +383,9 @@ export interface MatchHistoryPlayer {
   color: PlayerColor;
   isBot: boolean;
   resigned?: boolean;
+  betAmount?: number;
+  payout?: number;
+  netResult?: number;
 }
 
 export interface MatchHistoryEntry {
@@ -381,7 +405,54 @@ export interface MatchHistoryEntry {
   isDemo: boolean;
   boardTheme: BoardThemeId;
   players: MatchHistoryPlayer[];
+  isInvalid?: boolean;
+  invalidationReason?: string | null;
+  invalidatedBy?: string | null;
+  invalidatedAt?: string | null;
+  matchOutcome?: 'normal' | 'forfeit_restart' | 'forfeit_leave';
   finishedAt: string;
+  finishedAtIso?: string;
+}
+
+export interface CategoryChangeLog {
+  id: string;
+  userId: string;
+  userName: string;
+  fromCategory: PlayerCategory;
+  toCategory: PlayerCategory;
+  changedBy: string;
+  changedAt: string;
+  changedAtIso?: string;
+}
+
+export interface EarningsAdjustmentLog {
+  id: string;
+  userId: string;
+  userName: string;
+  previousEarnedKz: number;
+  newEarnedKz: number;
+  originalEarnedKz: number;
+  previousBalanceKz?: number | null;
+  newBalanceKz?: number | null;
+  previousWins: number;
+  newWins: number;
+  invalidatedMatchIds: string[];
+  reason: string;
+  adjustedBy: string;
+  createdAt: string;
+  createdAtIso?: string;
+}
+
+export interface ThemeGrantLog {
+  id: string;
+  userId: string;
+  userName: string;
+  themeId: BoardThemeId;
+  themeName: string;
+  action: 'GRANT' | 'REVOKE';
+  grantedBy: string;
+  createdAt: string;
+  createdAtIso?: string;
 }
 
 export interface AdminPlayerSummary {
@@ -396,8 +467,16 @@ export interface AdminPlayerSummary {
   matchesPlayed: number;
   wins: number;
   losses: number;
+  totalEarnedKz?: number;
+  totalEarnedUsdt?: number;
+  originalEarnedKz?: number | null;
+  originalWins?: number | null;
+  unlockedThemes?: BoardThemeId[];
   isSuspended: boolean;
   withdrawEnabled?: boolean;
+  withdrawAllowedAmount?: number | null;
+  withdrawAllowedCurrency?: Currency | null;
+  withdrawExpiresAt?: string | null;
   botDifficulty?: BotDifficulty;
   createdAt: string;
 }
@@ -413,8 +492,12 @@ export interface AdminOverview {
   jetStats: PalancaJetAdminStats;
   players: AdminPlayerSummary[];
   transactions: Transaction[];
+  deposits2026?: Transaction[];
   supportTickets: SupportTicket[];
   matchHistory: MatchHistoryEntry[];
+  categoryHistory?: CategoryChangeLog[];
+  earningsAdjustments?: EarningsAdjustmentLog[];
+  themeGrantHistory?: ThemeGrantLog[];
   smsMessages?: AdminSmsMessage[];
 }
 

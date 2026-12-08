@@ -11,7 +11,9 @@ import type {
   AppNotification,
   BoardThemeId,
   BotDifficulty,
+  CategoryChangeLog,
   Currency,
+  EarningsAdjustmentLog,
   MatchHistoryEntry,
   MatchHistoryPlayer,
   NotificationType,
@@ -32,9 +34,14 @@ import type {
   Room,
   SupportMessage,
   SupportTicket,
+  ThemeGrantLog,
   Transaction,
   User
 } from '../types/index.ts';
+import {
+  LUDO_MIN_BET_KZ,
+  LUDO_MIN_BET_USDT
+} from '../utils/ludoRules.ts';
 import {
   DEFAULT_JET_CONFIG,
   maskPlayerName,
@@ -72,6 +79,26 @@ export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
 const DEFAULT_AVATAR = 'futuristic:auto';
 const PLATFORM_CONFIG_FALLBACK_FILE =
   process.env.PLATFORM_CONFIG_PATH?.trim() || path.join(os.tmpdir(), 'nti_platform_config.json');
+const MEM_ARCHIVE_FILE =
+  process.env.MEM_ARCHIVE_PATH?.trim() || path.join(os.tmpdir(), 'nti_permanent_archive.json');
+const VALID_PLAYER_CATEGORIES: PlayerCategory[] = [
+  'Bronze',
+  'Prata',
+  'Ouro',
+  'Platina',
+  'Diamante',
+  'Lenda N'
+];
+const PREMIUM_BOARD_THEME_NAMES: Record<Exclude<BoardThemeId, 'classic'>, string> = {
+  kingdoms: 'Reinos Medievais',
+  football: 'Futebol: Real Madrid vs Barça',
+  future: 'Futuro Cyber Neon',
+  gang: 'Bairro Gang',
+  egyptian: 'Egípcio Faraós'
+};
+const MAX_WITHDRAW_GRANT_MS = 24 * 60 * 60 * 1000;
+const JONILSON_COMPLIANCE_KEY = 'jonilson_compliance_2026_v1';
+const JONILSON_BALANCE_COMPLIANCE_KEY = 'jonilson_balance_compliance_2026_v2';
 
 const ADMIN_PIN = (process.env.ADMIN_PIN || '123456').trim();
 const SESSION_SECRET =
@@ -210,15 +237,6 @@ export function verifyAdminPin(pin: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function computeCategory(wins: number): PlayerCategory {
-  if (wins >= 150) return 'Lenda N';
-  if (wins >= 80) return 'Diamante';
-  if (wins >= 40) return 'Platina';
-  if (wins >= 15) return 'Ouro';
-  if (wins >= 5) return 'Prata';
-  return 'Bronze';
-}
-
 function shouldUseSsl(connectionString: string): boolean {
   const lower = connectionString.toLowerCase();
   if (lower.includes('sslmode=disable')) return false;
@@ -284,6 +302,10 @@ class DatabaseRepository {
   private memPhoneIndex = new Map<string, string>();
   private memTransactions: Transaction[] = [];
   private memMatches: MatchHistoryEntry[] = [];
+  private memCategoryHistory: CategoryChangeLog[] = [];
+  private memEarningsAdjustments: EarningsAdjustmentLog[] = [];
+  private memThemeGrantHistory: ThemeGrantLog[] = [];
+  private memAppliedMigrations = new Set<string>();
   private memJetRounds: StoredJetRound[] = [];
   private memJetBets = new Map<string, StoredJetBet>();
   private memTickets: SupportTicket[] = [];
@@ -302,16 +324,19 @@ class DatabaseRepository {
       );
       this.storageMode = 'memory';
       this.loadFallbackConfigFile();
+      this.loadMemoryArchive();
       this.seedMemoryDefaults();
+      await this.applyInitialJonilsonCompliance();
       return;
     }
 
     this.pool = new Pool({
       connectionString: databaseUrl,
       ssl: shouldUseSsl(databaseUrl) ? { rejectUnauthorized: false } : false,
-      max: 15,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 15000
+      max: 4,
+      idleTimeoutMillis: 5000,
+      connectionTimeoutMillis: 20000,
+      allowExitOnIdle: true
     });
 
     this.pool.on('error', (err) => {
@@ -320,6 +345,7 @@ class DatabaseRepository {
 
     await this.createSchema();
     await this.seedPostgresDefaults();
+    await this.applyInitialJonilsonCompliance();
     this.storageMode = 'postgres';
     console.log('[N – DB] PostgreSQL ligado e esquema verificado com sucesso.');
   }
@@ -332,6 +358,55 @@ class DatabaseRepository {
       }
     } catch {
       this.memPlatformConfig = sanitizePlatformConfig(DEFAULT_PLATFORM_CONFIG);
+    }
+  }
+
+  private loadMemoryArchive() {
+    try {
+      if (!fs.existsSync(MEM_ARCHIVE_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(MEM_ARCHIVE_FILE, 'utf8')) as {
+        transactions?: Transaction[];
+        matches?: MatchHistoryEntry[];
+        categoryHistory?: CategoryChangeLog[];
+        earningsAdjustments?: EarningsAdjustmentLog[];
+        themeGrantHistory?: ThemeGrantLog[];
+        appliedMigrations?: string[];
+      };
+      if (Array.isArray(raw.transactions)) this.memTransactions = raw.transactions;
+      if (Array.isArray(raw.matches)) this.memMatches = raw.matches;
+      if (Array.isArray(raw.categoryHistory)) this.memCategoryHistory = raw.categoryHistory;
+      if (Array.isArray(raw.earningsAdjustments)) this.memEarningsAdjustments = raw.earningsAdjustments;
+      if (Array.isArray(raw.themeGrantHistory)) this.memThemeGrantHistory = raw.themeGrantHistory;
+      if (Array.isArray(raw.appliedMigrations)) {
+        this.memAppliedMigrations = new Set(raw.appliedMigrations);
+      }
+    } catch {
+      // ignore corrupt fallback archive
+    }
+  }
+
+  private saveMemoryArchive() {
+    if (this.pool) return;
+    try {
+      fs.mkdirSync(path.dirname(MEM_ARCHIVE_FILE), { recursive: true });
+      fs.writeFileSync(
+        MEM_ARCHIVE_FILE,
+        JSON.stringify(
+          {
+            transactions: this.memTransactions,
+            matches: this.memMatches,
+            categoryHistory: this.memCategoryHistory,
+            earningsAdjustments: this.memEarningsAdjustments,
+            themeGrantHistory: this.memThemeGrantHistory,
+            appliedMigrations: Array.from(this.memAppliedMigrations)
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+    } catch {
+      // ignore disk write errors in sandboxed fallback mode
     }
   }
 
@@ -505,7 +580,18 @@ class DatabaseRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS self_excluded_until TIMESTAMPTZ;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_difficulty TEXT NOT NULL DEFAULT 'medium';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_enabled BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_allowed_amount NUMERIC(18, 4);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_allowed_currency TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_granted_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS withdraw_expires_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS original_earned_kz NUMERIC(18, 2);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS original_wins INTEGER;
       ALTER TABLE match_history ADD COLUMN IF NOT EXISTS game_type TEXT NOT NULL DEFAULT 'ludo';
+      ALTER TABLE match_history ADD COLUMN IF NOT EXISTS is_invalid BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE match_history ADD COLUMN IF NOT EXISTS invalidation_reason TEXT;
+      ALTER TABLE match_history ADD COLUMN IF NOT EXISTS invalidated_by TEXT;
+      ALTER TABLE match_history ADD COLUMN IF NOT EXISTS invalidated_at TIMESTAMPTZ;
+      ALTER TABLE match_history ADD COLUMN IF NOT EXISTS match_outcome TEXT NOT NULL DEFAULT 'normal';
       ALTER TABLE transactions ADD COLUMN IF NOT EXISTS used_bonus_kz NUMERIC(18, 2) NOT NULL DEFAULT 0;
 
       CREATE TABLE IF NOT EXISTS palanca_jet_rounds (
@@ -561,6 +647,54 @@ class DatabaseRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_admin_sms_player_created ON admin_sms_messages(player_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS category_history (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_name TEXT NOT NULL,
+        from_category TEXT NOT NULL,
+        to_category TEXT NOT NULL,
+        changed_by TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_category_history_created ON category_history(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS earnings_adjustments (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_name TEXT NOT NULL,
+        previous_earned_kz NUMERIC(18, 2) NOT NULL DEFAULT 0,
+        new_earned_kz NUMERIC(18, 2) NOT NULL DEFAULT 0,
+        original_earned_kz NUMERIC(18, 2) NOT NULL DEFAULT 0,
+        previous_balance_kz NUMERIC(18, 2),
+        new_balance_kz NUMERIC(18, 2),
+        previous_wins INTEGER NOT NULL DEFAULT 0,
+        new_wins INTEGER NOT NULL DEFAULT 0,
+        invalidated_match_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        reason TEXT NOT NULL,
+        adjusted_by TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      ALTER TABLE earnings_adjustments
+        ADD COLUMN IF NOT EXISTS previous_balance_kz NUMERIC(18, 2),
+        ADD COLUMN IF NOT EXISTS new_balance_kz NUMERIC(18, 2);
+
+      CREATE INDEX IF NOT EXISTS idx_earnings_adjustments_created ON earnings_adjustments(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS theme_grant_history (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_name TEXT NOT NULL,
+        theme_id TEXT NOT NULL,
+        theme_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        granted_by TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_theme_grant_history_created ON theme_grant_history(created_at DESC);
     `);
   }
 
@@ -602,6 +736,27 @@ class DatabaseRepository {
       : ['classic'];
     if (!unlockedThemes.includes('classic')) unlockedThemes.unshift('classic');
 
+    const withdrawGrantedAt = row.withdraw_granted_at
+      ? new Date(row.withdraw_granted_at as string | Date).toISOString()
+      : null;
+    const withdrawExpiresAt = row.withdraw_expires_at
+      ? new Date(row.withdraw_expires_at as string | Date).toISOString()
+      : null;
+    const expiresMs = withdrawExpiresAt ? new Date(withdrawExpiresAt).getTime() : null;
+    const isWithdrawExpired =
+      expiresMs !== null && Number.isFinite(expiresMs) && Date.now() >= expiresMs;
+
+    const rawAllowedAmount =
+      row.withdraw_allowed_amount !== null && row.withdraw_allowed_amount !== undefined
+        ? Number(row.withdraw_allowed_amount)
+        : null;
+    const withdrawAllowedCurrency: Currency | null =
+      row.withdraw_allowed_currency === 'USDT'
+        ? 'USDT'
+        : row.withdraw_allowed_currency === 'KZ'
+        ? 'KZ'
+        : null;
+
     return {
       id: String(row.id),
       name: String(row.name),
@@ -639,13 +794,26 @@ class DatabaseRepository {
       isIdentityVerified: Boolean(row.is_identity_verified ?? true),
       isAgeVerified: Boolean(row.is_age_verified ?? true),
       isSuspended: Boolean(row.is_suspended ?? false),
-      withdrawEnabled: Boolean(row.withdraw_enabled ?? false),
+      withdrawEnabled: Boolean(row.withdraw_enabled ?? false) && !isWithdrawExpired,
+      withdrawAllowedAmount: !isWithdrawExpired ? rawAllowedAmount : null,
+      withdrawAllowedCurrency: !isWithdrawExpired ? withdrawAllowedCurrency : null,
+      withdrawGrantedAt: !isWithdrawExpired ? withdrawGrantedAt : null,
+      withdrawExpiresAt,
+      originalEarnedKz:
+        row.original_earned_kz !== null && row.original_earned_kz !== undefined
+          ? Number(row.original_earned_kz)
+          : null,
+      originalWins:
+        row.original_wins !== null && row.original_wins !== undefined
+          ? Number(row.original_wins)
+          : null,
       botDifficulty: row.bot_difficulty === 'hard' ? 'hard' : 'medium',
       createdAt: formatDatePtAo(row.created_at as string | Date)
     };
   }
 
   private mapTransactionRow(row: Record<string, unknown>): Transaction {
+    const rawCreated = row.created_at ? new Date(row.created_at as string | Date) : new Date();
     return {
       id: String(row.id),
       userId: String(row.user_id),
@@ -664,7 +832,8 @@ class DatabaseRepository {
       themeName: row.theme_name ? String(row.theme_name) : undefined,
       reason: row.reason ? String(row.reason) : undefined,
       grantedBy: row.granted_by ? String(row.granted_by) : undefined,
-      createdAt: formatDatePtAo(row.created_at as string | Date),
+      createdAt: formatDatePtAo(rawCreated),
+      createdAtIso: rawCreated.toISOString(),
       updatedAt: row.updated_at ? formatDatePtAo(row.updated_at as string | Date) : undefined
     };
   }
@@ -707,6 +876,10 @@ class DatabaseRepository {
   }
 
   private mapMatchRow(row: Record<string, unknown>): MatchHistoryEntry {
+    const rawFinished = row.finished_at ? new Date(row.finished_at as string | Date) : new Date();
+    const rawOutcome = String(row.match_outcome || 'normal');
+    const matchOutcome: MatchHistoryEntry['matchOutcome'] =
+      rawOutcome === 'forfeit_restart' || rawOutcome === 'forfeit_leave' ? rawOutcome : 'normal';
     return {
       id: String(row.id),
       gameType:
@@ -729,7 +902,71 @@ class DatabaseRepository {
       isDemo: Boolean(row.is_demo),
       boardTheme: (row.board_theme as BoardThemeId) || 'classic',
       players: Array.isArray(row.players) ? (row.players as MatchHistoryPlayer[]) : [],
-      finishedAt: formatDatePtAo(row.finished_at as string | Date)
+      isInvalid: Boolean(row.is_invalid ?? false),
+      invalidationReason: row.invalidation_reason ? String(row.invalidation_reason) : null,
+      invalidatedBy: row.invalidated_by ? String(row.invalidated_by) : null,
+      invalidatedAt: row.invalidated_at ? formatDatePtAo(row.invalidated_at as string | Date) : null,
+      matchOutcome,
+      finishedAt: formatDatePtAo(rawFinished),
+      finishedAtIso: rawFinished.toISOString()
+    };
+  }
+
+  private mapCategoryHistoryRow(row: Record<string, unknown>): CategoryChangeLog {
+    const rawCreated = row.created_at ? new Date(row.created_at as string | Date) : new Date();
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      userName: String(row.user_name || 'Jogador'),
+      fromCategory: (row.from_category as PlayerCategory) || 'Bronze',
+      toCategory: (row.to_category as PlayerCategory) || 'Bronze',
+      changedBy: String(row.changed_by || 'Administrador N'),
+      changedAt: formatDatePtAo(rawCreated),
+      changedAtIso: rawCreated.toISOString()
+    };
+  }
+
+  private mapEarningsAdjustmentRow(row: Record<string, unknown>): EarningsAdjustmentLog {
+    const rawCreated = row.created_at ? new Date(row.created_at as string | Date) : new Date();
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      userName: String(row.user_name || 'Jogador'),
+      previousEarnedKz: Number(row.previous_earned_kz ?? 0),
+      newEarnedKz: Number(row.new_earned_kz ?? 0),
+      originalEarnedKz: Number(row.original_earned_kz ?? 0),
+      previousBalanceKz:
+        row.previous_balance_kz !== null && row.previous_balance_kz !== undefined
+          ? Number(row.previous_balance_kz)
+          : null,
+      newBalanceKz:
+        row.new_balance_kz !== null && row.new_balance_kz !== undefined
+          ? Number(row.new_balance_kz)
+          : null,
+      previousWins: Number(row.previous_wins ?? 0),
+      newWins: Number(row.new_wins ?? 0),
+      invalidatedMatchIds: Array.isArray(row.invalidated_match_ids)
+        ? (row.invalidated_match_ids as string[])
+        : [],
+      reason: String(row.reason || ''),
+      adjustedBy: String(row.adjusted_by || 'Administrador N'),
+      createdAt: formatDatePtAo(rawCreated),
+      createdAtIso: rawCreated.toISOString()
+    };
+  }
+
+  private mapThemeGrantRow(row: Record<string, unknown>): ThemeGrantLog {
+    const rawCreated = row.created_at ? new Date(row.created_at as string | Date) : new Date();
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      userName: String(row.user_name || 'Jogador'),
+      themeId: (row.theme_id as BoardThemeId) || 'classic',
+      themeName: String(row.theme_name || row.theme_id || ''),
+      action: row.action === 'REVOKE' ? 'REVOKE' : 'GRANT',
+      grantedBy: String(row.granted_by || 'Administrador N'),
+      createdAt: formatDatePtAo(rawCreated),
+      createdAtIso: rawCreated.toISOString()
     };
   }
 
@@ -749,7 +986,15 @@ class DatabaseRepository {
 
   private sanitizeUser(u: StoredUser): User {
     const { passwordHash: _omit, password: _omit2, ...clean } = u;
-    return clean;
+    const expiresMs = clean.withdrawExpiresAt ? new Date(clean.withdrawExpiresAt).getTime() : null;
+    const isExpired = expiresMs !== null && Number.isFinite(expiresMs) && Date.now() >= expiresMs;
+    return {
+      ...clean,
+      withdrawEnabled: Boolean(clean.withdrawEnabled) && !isExpired,
+      withdrawAllowedAmount: !isExpired ? clean.withdrawAllowedAmount ?? null : null,
+      withdrawAllowedCurrency: !isExpired ? clean.withdrawAllowedCurrency ?? null : null,
+      withdrawGrantedAt: !isExpired ? clean.withdrawGrantedAt ?? null : null
+    };
   }
 
   // ---------- Platform Config & Payment Settings ----------
@@ -1096,6 +1341,7 @@ class DatabaseRepository {
         : 'Depósito registrado pelo jogador. Aguardando aprovação administrativa.';
 
     if (!this.pool) {
+      const now = new Date();
       const tx: Transaction = {
         id: txId,
         userId: user.id,
@@ -1112,9 +1358,11 @@ class DatabaseRepository {
         notes,
         themeId: params.themeId,
         themeName: params.themeName,
-        createdAt: formatDatePtAo(new Date())
+        createdAt: formatDatePtAo(now),
+        createdAtIso: now.toISOString()
       };
       this.memTransactions.unshift(tx);
+      this.saveMemoryArchive();
       return { ok: true, transaction: tx };
     }
 
@@ -1182,15 +1430,19 @@ class DatabaseRepository {
         }
         u.kzBalance = Number((u.kzBalance - amount).toFixed(2));
         u.kzReserved = Number((u.kzReserved + amount).toFixed(2));
-        u.withdrawEnabled = false;
       } else {
         if (u.usdtBalance < amount) {
           return { ok: false, error: 'Saldo em USDT insuficiente para realizar este levantamento.' };
         }
         u.usdtBalance = Number((u.usdtBalance - amount).toFixed(4));
         u.usdtReserved = Number((u.usdtReserved + amount).toFixed(4));
-        u.withdrawEnabled = false;
       }
+      u.withdrawEnabled = false;
+      u.withdrawAllowedAmount = null;
+      u.withdrawAllowedCurrency = null;
+      u.withdrawGrantedAt = null;
+      u.withdrawExpiresAt = null;
+      const now = new Date();
       const tx: Transaction = {
         id: txId,
         userId: u.id,
@@ -1204,9 +1456,11 @@ class DatabaseRepository {
         network: params.network,
         reference,
         notes,
-        createdAt: formatDatePtAo(new Date())
+        createdAt: formatDatePtAo(now),
+        createdAtIso: now.toISOString()
       };
       this.memTransactions.unshift(tx);
+      this.saveMemoryArchive();
       return { ok: true, user: this.sanitizeUser(u), transaction: tx };
     }
 
@@ -1228,8 +1482,8 @@ class DatabaseRepository {
 
       const updateQuery =
         params.currency === 'KZ'
-          ? `UPDATE users SET kz_balance = kz_balance - $2, kz_reserved = kz_reserved + $2, withdraw_enabled = false, updated_at = NOW() WHERE id = $1 RETURNING *`
-          : `UPDATE users SET usdt_balance = usdt_balance - $2, usdt_reserved = usdt_reserved + $2, withdraw_enabled = false, updated_at = NOW() WHERE id = $1 RETURNING *`;
+          ? `UPDATE users SET kz_balance = kz_balance - $2, kz_reserved = kz_reserved + $2, withdraw_enabled = false, withdraw_allowed_amount = NULL, withdraw_allowed_currency = NULL, withdraw_granted_at = NULL, withdraw_expires_at = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`
+          : `UPDATE users SET usdt_balance = usdt_balance - $2, usdt_reserved = usdt_reserved + $2, withdraw_enabled = false, withdraw_allowed_amount = NULL, withdraw_allowed_currency = NULL, withdraw_granted_at = NULL, withdraw_expires_at = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`;
 
       const updatedUserRes = await client.query(updateQuery, [params.userId, amount]);
 
@@ -1262,6 +1516,42 @@ class DatabaseRepository {
 
   // ---------- Server-Authoritative Match Stakes & Settlement ----------
 
+  async checkMatchStakeEligibility(params: {
+    userId: string;
+    currency: Currency;
+    amount: number;
+    isDemo: boolean;
+  }): Promise<{ ok: true } | { ok: false; error: string }> {
+    const amount = Number(params.amount);
+    const minBet = params.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+    if (!Number.isFinite(amount) || amount < minBet) {
+      return {
+        ok: false,
+        error:
+          params.currency === 'USDT'
+            ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+            : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+      };
+    }
+
+    const u = await this.getUserById(params.userId);
+    if (!u) return { ok: false, error: 'Sessão de jogador inválida. Faça login novamente.' };
+    if (u.isSuspended) return { ok: false, error: 'Conta suspensa.' };
+
+    const available = params.isDemo
+      ? params.currency === 'KZ'
+        ? u.demoKzBalance ?? 0
+        : u.demoUsdtBalance ?? 0
+      : params.currency === 'KZ'
+      ? u.kzBalance
+      : u.usdtBalance;
+
+    if (available < amount) {
+      return { ok: false, error: 'Saldo insuficiente' };
+    }
+    return { ok: true };
+  }
+
   async debitMatchStake(params: {
     userId: string;
     currency: Currency;
@@ -1271,9 +1561,15 @@ class DatabaseRepository {
     roomCode: string;
   }): Promise<{ ok: true; user: User | null } | { ok: false; error: string }> {
     const amount = Number(params.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      const u = await this.getUserById(params.userId);
-      return { ok: true, user: u };
+    const minBet = params.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+    if (!Number.isFinite(amount) || amount < minBet) {
+      return {
+        ok: false,
+        error:
+          params.currency === 'USDT'
+            ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+            : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+      };
     }
 
     if (!this.pool) {
@@ -1284,12 +1580,12 @@ class DatabaseRepository {
       if (params.isDemo) {
         if (params.currency === 'KZ') {
           if ((u.demoKzBalance ?? 0) < amount) {
-            return { ok: false, error: 'Saldo Demo KZ insuficiente para esta aposta.' };
+            return { ok: false, error: 'Saldo insuficiente' };
           }
           u.demoKzBalance = Number(((u.demoKzBalance ?? 0) - amount).toFixed(2));
         } else {
           if ((u.demoUsdtBalance ?? 0) < amount) {
-            return { ok: false, error: 'Saldo Demo USDT insuficiente para esta aposta.' };
+            return { ok: false, error: 'Saldo insuficiente' };
           }
           u.demoUsdtBalance = Number(((u.demoUsdtBalance ?? 0) - amount).toFixed(4));
         }
@@ -1298,22 +1594,17 @@ class DatabaseRepository {
 
       if (params.currency === 'KZ') {
         if (u.kzBalance < amount) {
-          return {
-            ok: false,
-            error: 'Saldo Real KZ insuficiente para esta aposta. Deposite na carteira ou use o Modo DEMO.'
-          };
+          return { ok: false, error: 'Saldo insuficiente' };
         }
         u.kzBalance = Number((u.kzBalance - amount).toFixed(2));
       } else {
         if (u.usdtBalance < amount) {
-          return {
-            ok: false,
-            error: 'Saldo Real USDT insuficiente para esta aposta. Deposite na carteira ou use o Modo DEMO.'
-          };
+          return { ok: false, error: 'Saldo insuficiente' };
         }
         u.usdtBalance = Number((u.usdtBalance - amount).toFixed(4));
       }
 
+      const now = new Date();
       this.memTransactions.unshift({
         id: `tx_bet_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         userId: u.id,
@@ -1326,8 +1617,10 @@ class DatabaseRepository {
         method: 'MULTICAIXA_EXPRESS',
         reference: `BET-${params.roomCode}`,
         notes: `Entrada na mesa ${params.roomCode}`,
-        createdAt: formatDatePtAo(new Date())
+        createdAt: formatDatePtAo(now),
+        createdAtIso: now.toISOString()
       });
+      this.saveMemoryArchive();
 
       return { ok: true, user: this.sanitizeUser(u) };
     }
@@ -1343,7 +1636,7 @@ class DatabaseRepository {
       if (params.isDemo) {
         const col = params.currency === 'KZ' ? 'demo_kz_balance' : 'demo_usdt_balance';
         if (Number(row[col] ?? 0) < amount) {
-          return { ok: false, error: `Saldo Demo ${params.currency} insuficiente para esta aposta.` };
+          return { ok: false, error: 'Saldo insuficiente' };
         }
         const updated = await client.query(
           `UPDATE users SET ${col} = ${col} - $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
@@ -1354,10 +1647,7 @@ class DatabaseRepository {
 
       const balCol = params.currency === 'KZ' ? 'kz_balance' : 'usdt_balance';
       if (Number(row[balCol] ?? 0) < amount) {
-        return {
-          ok: false,
-          error: `Saldo Real ${params.currency} insuficiente para esta aposta. Deposite na carteira ou use o Modo DEMO.`
-        };
+        return { ok: false, error: 'Saldo insuficiente' };
       }
       const updated = await client.query(
         `UPDATE users SET ${balCol} = ${balCol} - $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
@@ -1404,6 +1694,7 @@ class DatabaseRepository {
       } else {
         if (params.currency === 'KZ') u.kzBalance = Number((u.kzBalance + amount).toFixed(2));
         else u.usdtBalance = Number((u.usdtBalance + amount).toFixed(4));
+        const now = new Date();
         this.memTransactions.unshift({
           id: `tx_ref_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
           userId: u.id,
@@ -1416,8 +1707,10 @@ class DatabaseRepository {
           method: 'MULTICAIXA_EXPRESS',
           reference: `REFUND-${params.roomCode}`,
           notes: `Reembolso de aposta (saída antes do início na mesa ${params.roomCode})`,
-          createdAt: formatDatePtAo(new Date())
+          createdAt: formatDatePtAo(now),
+          createdAtIso: now.toISOString()
         });
+        this.saveMemoryArchive();
       }
       return this.sanitizeUser(u);
     }
@@ -1463,8 +1756,10 @@ class DatabaseRepository {
     room: Room;
     matchKey: string;
     winnerColor: PlayerColor;
+    matchOutcome?: 'normal' | 'forfeit_restart' | 'forfeit_leave';
   }): Promise<{ affectedUsers: User[]; matchEntry: MatchHistoryEntry | null }> {
     const { room, matchKey, winnerColor } = params;
+    const matchOutcome: MatchHistoryEntry['matchOutcome'] = params.matchOutcome || 'normal';
     const winnerSlot = room.players.find((p) => p.color === winnerColor) || null;
 
     const totalPot = room.betAmount > 0 ? room.betAmount * room.players.length : 0;
@@ -1473,15 +1768,30 @@ class DatabaseRepository {
     const platformCommission = Math.max(0, totalPot - prizePool);
     const isDemo = Boolean(room.isDemo || room.betAmount === 0);
 
-    const playersSummary: MatchHistoryPlayer[] = room.players.map((p) => ({
-      userId: p.userId,
-      name: p.name,
-      color: p.color,
-      isBot: p.isBot,
-      resigned: Boolean(p.resigned)
-    }));
+    const playersSummary: MatchHistoryPlayer[] = room.players.map((p) => {
+      const stake = p.isBot || p.adminControlled ? 0 : room.betAmount;
+      const isWinner = p.color === winnerColor;
+      const payout = p.isBot || p.adminControlled ? 0 : isWinner ? prizePool : 0;
+      const netResult =
+        p.isBot || p.adminControlled
+          ? 0
+          : Number((payout - stake).toFixed(room.currency === 'USDT' ? 4 : 2));
+      return {
+        userId: p.userId,
+        name: p.name,
+        color: p.color,
+        isBot: p.isBot,
+        resigned: Boolean(p.resigned),
+        betAmount: stake,
+        payout,
+        netResult
+      };
+    });
 
     const matchId = `match_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+    const nowIso = now.toISOString();
 
     if (!this.pool) {
       if (this.settledMatchKeys.has(matchKey)) {
@@ -1498,7 +1808,6 @@ class DatabaseRepository {
 
         if (slot.color === winnerColor) {
           u.wins += 1;
-          u.category = computeCategory(u.wins);
           if (prizePool > 0) {
             if (isDemo) {
               if (room.currency === 'KZ') {
@@ -1526,7 +1835,8 @@ class DatabaseRepository {
                 method: 'MULTICAIXA_EXPRESS',
                 reference: `WIN-${room.code}`,
                 notes: `Prémio de vitória na mesa ${room.name} (${room.code})`,
-                createdAt: formatDatePtAo(new Date())
+                createdAt: nowStr,
+                createdAtIso: nowIso
               });
             }
           }
@@ -1559,7 +1869,8 @@ class DatabaseRepository {
             method: 'MULTICAIXA_EXPRESS',
             reference: `COM-${room.code}`,
             notes: `Comissão da Banca (${100 - winnerPct}%) da mesa ${room.code}`,
-            createdAt: formatDatePtAo(new Date())
+            createdAt: nowStr,
+            createdAtIso: nowIso
           });
         }
       }
@@ -1580,9 +1891,13 @@ class DatabaseRepository {
         isDemo,
         boardTheme: room.boardTheme || 'classic',
         players: playersSummary,
-        finishedAt: formatDatePtAo(new Date())
+        isInvalid: false,
+        matchOutcome,
+        finishedAt: nowStr,
+        finishedAtIso: nowIso
       };
       this.memMatches.unshift(entry);
+      this.saveMemoryArchive();
       return { affectedUsers: affected, matchEntry: entry };
     }
 
@@ -1590,8 +1905,8 @@ class DatabaseRepository {
       const insertMatch = await client.query(
         `INSERT INTO match_history (
           id, match_key, room_id, room_code, room_name, winner_user_id, winner_name, winner_color,
-          currency, bet_amount, total_pot, prize_pool, platform_commission, is_demo, board_theme, players
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
+          currency, bet_amount, total_pot, prize_pool, platform_commission, is_demo, board_theme, players, match_outcome
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17)
         ON CONFLICT (match_key) DO NOTHING
         RETURNING *`,
         [
@@ -1610,7 +1925,8 @@ class DatabaseRepository {
           platformCommission,
           isDemo,
           room.boardTheme || 'classic',
-          JSON.stringify(playersSummary)
+          JSON.stringify(playersSummary),
+          matchOutcome
         ]
       );
 
@@ -1634,33 +1950,31 @@ class DatabaseRepository {
 
         if (slot.color === winnerColor) {
           const nextWins = Number(row.wins ?? 0) + 1;
-          const nextCat = computeCategory(nextWins);
 
           let balUpdate = '';
           if (prizePool > 0) {
             if (isDemo) {
               balUpdate =
                 room.currency === 'KZ'
-                  ? `, demo_kz_balance = demo_kz_balance + $4`
-                  : `, demo_usdt_balance = demo_usdt_balance + $4`;
+                  ? `, demo_kz_balance = demo_kz_balance + $3`
+                  : `, demo_usdt_balance = demo_usdt_balance + $3`;
             } else {
               balUpdate =
                 room.currency === 'KZ'
-                  ? `, kz_balance = kz_balance + $4, total_earned_kz = total_earned_kz + $4`
-                  : `, usdt_balance = usdt_balance + $4, total_earned_usdt = total_earned_usdt + $4`;
+                  ? `, kz_balance = kz_balance + $3, total_earned_kz = total_earned_kz + $3`
+                  : `, usdt_balance = usdt_balance + $3, total_earned_usdt = total_earned_usdt + $3`;
             }
           }
 
           const updatedRes = await client.query(
             `UPDATE users
              SET matches_played = matches_played + 1,
-                 wins = $2,
-                 category = $3
+                 wins = $2
                  ${balUpdate},
                  updated_at = NOW()
              WHERE id = $1
              RETURNING *`,
-            prizePool > 0 ? [slot.userId, nextWins, nextCat, prizePool] : [slot.userId, nextWins, nextCat]
+            prizePool > 0 ? [slot.userId, nextWins, prizePool] : [slot.userId, nextWins]
           );
           affectedUsers.push(this.mapUserRow(updatedRes.rows[0]));
 
@@ -1727,6 +2041,218 @@ class DatabaseRepository {
     });
   }
 
+  async recordLudoForfeit(params: {
+    room: Room;
+    forfeiterUserId: string;
+    reason: 'forfeit_restart' | 'forfeit_leave';
+    matchKey: string;
+  }): Promise<{ affectedUsers: User[]; matchEntry: MatchHistoryEntry | null }> {
+    const { room, forfeiterUserId, reason, matchKey } = params;
+    const forfeiterSlot = room.players.find((p) => p.userId === forfeiterUserId);
+    if (!forfeiterSlot || forfeiterSlot.isBot || forfeiterSlot.adminControlled) {
+      return { affectedUsers: [], matchEntry: null };
+    }
+
+    const activeHumans = room.players.filter(
+      (p) => p.userId !== forfeiterUserId && !p.isBot && !p.adminControlled && !p.resigned
+    );
+    const opponent =
+      room.players.find((p) => p.userId !== forfeiterUserId && !p.resigned) || null;
+    const isDemo = Boolean(room.isDemo || room.betAmount === 0);
+    const totalPot = room.betAmount > 0 ? room.betAmount * room.players.length : 0;
+    const winnerPct = room.winnerPercent ?? 75;
+    // Award prize only if a single remaining human opponent wins (in vs Bot, no human prize is paid)
+    const humanWinnerSlot = activeHumans.length === 1 && room.players.length === 2 ? activeHumans[0] : null;
+    const prizePool = humanWinnerSlot && totalPot > 0 ? Math.round(totalPot * (winnerPct / 100)) : 0;
+    const platformCommission = totalPot > 0 ? Math.max(0, totalPot - prizePool) : 0;
+
+    const playersSummary: MatchHistoryPlayer[] = room.players.map((p) => {
+      const stake = p.isBot || p.adminControlled ? 0 : room.betAmount;
+      const isWinner = humanWinnerSlot
+        ? p.userId === humanWinnerSlot.userId
+        : Boolean(opponent && p.userId === opponent.userId);
+      const payout = humanWinnerSlot && p.userId === humanWinnerSlot.userId ? prizePool : 0;
+      const netResult =
+        p.isBot || p.adminControlled
+          ? 0
+          : p.userId === forfeiterUserId
+          ? Number((-stake).toFixed(room.currency === 'USDT' ? 4 : 2))
+          : Number((payout - stake).toFixed(room.currency === 'USDT' ? 4 : 2));
+      return {
+        userId: p.userId,
+        name: p.name,
+        color: p.color,
+        isBot: p.isBot,
+        resigned: p.userId === forfeiterUserId ? true : Boolean(p.resigned),
+        betAmount: stake,
+        payout,
+        netResult: isWinner && p.isBot ? 0 : netResult
+      };
+    });
+
+    const matchId = `match_forf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+    const nowIso = now.toISOString();
+    const winnerSlot = humanWinnerSlot || opponent;
+    const reasonLabel =
+      reason === 'forfeit_restart' ? 'Desistência (Recomeçar)' : 'Desistência (Saiu da Mesa)';
+
+    if (!this.pool) {
+      if (this.settledMatchKeys.has(matchKey)) {
+        return { affectedUsers: [], matchEntry: null };
+      }
+      this.settledMatchKeys.add(matchKey);
+
+      const affected: User[] = [];
+      const u = this.memUsers.get(forfeiterUserId);
+      if (u) {
+        u.matchesPlayed += 1;
+        u.losses += 1;
+        if (!isDemo && room.betAmount > 0) {
+          if (room.currency === 'KZ') {
+            u.totalLostKz = Number((u.totalLostKz + room.betAmount).toFixed(2));
+          } else {
+            u.totalLostUsdt = Number((u.totalLostUsdt + room.betAmount).toFixed(4));
+          }
+        }
+        affected.push(this.sanitizeUser(u));
+      }
+
+      if (humanWinnerSlot) {
+        const w = this.memUsers.get(humanWinnerSlot.userId);
+        if (w) {
+          w.matchesPlayed += 1;
+          w.wins += 1;
+          if (prizePool > 0) {
+            if (isDemo) {
+              if (room.currency === 'KZ') {
+                w.demoKzBalance = Number(((w.demoKzBalance ?? 0) + prizePool).toFixed(2));
+              } else {
+                w.demoUsdtBalance = Number(((w.demoUsdtBalance ?? 0) + prizePool).toFixed(4));
+              }
+            } else {
+              if (room.currency === 'KZ') {
+                w.kzBalance = Number((w.kzBalance + prizePool).toFixed(2));
+                w.totalEarnedKz = Number((w.totalEarnedKz + prizePool).toFixed(2));
+              } else {
+                w.usdtBalance = Number((w.usdtBalance + prizePool).toFixed(4));
+                w.totalEarnedUsdt = Number((w.totalEarnedUsdt + prizePool).toFixed(4));
+              }
+            }
+          }
+          affected.push(this.sanitizeUser(w));
+        }
+      }
+
+      const entry: MatchHistoryEntry = {
+        id: matchId,
+        roomId: room.id,
+        roomCode: room.code,
+        roomName: `${room.name} · ${reasonLabel}`,
+        winnerUserId: winnerSlot?.userId || null,
+        winnerName: winnerSlot?.name || null,
+        winnerColor: winnerSlot?.color || null,
+        currency: room.currency,
+        betAmount: room.betAmount,
+        totalPot,
+        prizePool,
+        platformCommission,
+        isDemo,
+        boardTheme: room.boardTheme || 'classic',
+        players: playersSummary,
+        isInvalid: false,
+        matchOutcome: reason,
+        finishedAt: nowStr,
+        finishedAtIso: nowIso
+      };
+      this.memMatches.unshift(entry);
+      this.saveMemoryArchive();
+      return { affectedUsers: affected, matchEntry: entry };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const insertMatch = await client.query(
+        `INSERT INTO match_history (
+          id, match_key, room_id, room_code, room_name, winner_user_id, winner_name, winner_color,
+          currency, bet_amount, total_pot, prize_pool, platform_commission, is_demo, board_theme, players, match_outcome
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17)
+        ON CONFLICT (match_key) DO NOTHING
+        RETURNING *`,
+        [
+          matchId,
+          matchKey,
+          room.id,
+          room.code,
+          `${room.name} · ${reasonLabel}`,
+          winnerSlot?.userId || null,
+          winnerSlot?.name || null,
+          winnerSlot?.color || null,
+          room.currency,
+          room.betAmount,
+          totalPot,
+          prizePool,
+          platformCommission,
+          isDemo,
+          room.boardTheme || 'classic',
+          JSON.stringify(playersSummary),
+          reason
+        ]
+      );
+      if (insertMatch.rows.length === 0) {
+        return { affectedUsers: [], matchEntry: null };
+      }
+
+      const affectedUsers: User[] = [];
+      const lossUpdate =
+        !isDemo && room.betAmount > 0
+          ? room.currency === 'KZ'
+            ? `, total_lost_kz = total_lost_kz + $2`
+            : `, total_lost_usdt = total_lost_usdt + $2`
+          : '';
+      const fUpd = await client.query(
+        `UPDATE users
+         SET matches_played = matches_played + 1,
+             losses = losses + 1
+             ${lossUpdate},
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        !isDemo && room.betAmount > 0 ? [forfeiterUserId, room.betAmount] : [forfeiterUserId]
+      );
+      if (fUpd.rows[0]) affectedUsers.push(this.mapUserRow(fUpd.rows[0]));
+
+      if (humanWinnerSlot) {
+        const balUpdate =
+          prizePool > 0
+            ? isDemo
+              ? room.currency === 'KZ'
+                ? `, demo_kz_balance = demo_kz_balance + $2`
+                : `, demo_usdt_balance = demo_usdt_balance + $2`
+              : room.currency === 'KZ'
+              ? `, kz_balance = kz_balance + $2, total_earned_kz = total_earned_kz + $2`
+              : `, usdt_balance = usdt_balance + $2, total_earned_usdt = total_earned_usdt + $2`
+            : '';
+        const wUpd = await client.query(
+          `UPDATE users
+           SET matches_played = matches_played + 1,
+               wins = wins + 1
+               ${balUpdate},
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          prizePool > 0 ? [humanWinnerSlot.userId, prizePool] : [humanWinnerSlot.userId]
+        );
+        if (wUpd.rows[0]) affectedUsers.push(this.mapUserRow(wUpd.rows[0]));
+      }
+
+      return {
+        affectedUsers,
+        matchEntry: this.mapMatchRow(insertMatch.rows[0])
+      };
+    });
+  }
+
   // ---------- Queries for User & Public ----------
 
   async getUserTransactions(userId: string): Promise<Transaction[]> {
@@ -1759,6 +2285,125 @@ class DatabaseRepository {
       [userId]
     );
     return res.rows.map((r) => this.mapMatchRow(r));
+  }
+
+  async getUserSyncBundle(
+    userId: string,
+    includeMeExtras = false
+  ): Promise<{
+    user: User | null;
+    transactions: Transaction[];
+    matchHistory: MatchHistoryEntry[];
+    notifications: AppNotification[];
+    smsMessages: AdminSmsMessage[];
+    supportTickets?: SupportTicket[];
+    paymentSettings?: PaymentSettings;
+    platformConfig?: PlatformConfig;
+  }> {
+    if (!this.pool) {
+      const user = await this.getUserById(userId);
+      if (!user) {
+        return {
+          user: null,
+          transactions: [],
+          matchHistory: [],
+          notifications: [],
+          smsMessages: []
+        };
+      }
+      return {
+        user,
+        transactions: await this.getUserTransactions(userId),
+        matchHistory: await this.getUserMatchHistory(userId),
+        notifications: await this.getUserNotifications(userId),
+        smsMessages: await this.getPlayerSmsMessages(userId),
+        ...(includeMeExtras
+          ? {
+              supportTickets: await this.getUserSupportTickets(userId),
+              paymentSettings: await this.getPaymentSettings(),
+              platformConfig: await this.getPlatformConfig()
+            }
+          : {})
+      };
+    }
+
+    return this.withPgClient(async (client) => {
+      const uRes = await client.query(`SELECT * FROM users WHERE id = $1 LIMIT 1`, [userId]);
+      if (!uRes.rows[0]) {
+        return {
+          user: null,
+          transactions: [],
+          matchHistory: [],
+          notifications: [],
+          smsMessages: []
+        };
+      }
+      const user = this.mapUserRow(uRes.rows[0]);
+
+      const txRes = await client.query(
+        `SELECT * FROM transactions WHERE user_id = $1 AND type <> 'COMMISSION' ORDER BY created_at DESC LIMIT 100`,
+        [userId]
+      );
+      const matchRes = await client.query(
+        `SELECT * FROM match_history
+         WHERE EXISTS (
+           SELECT 1 FROM jsonb_array_elements(players) elem
+           WHERE elem->>'userId' = $1
+         )
+         ORDER BY finished_at DESC
+         LIMIT 50`,
+        [userId]
+      );
+      const notifRes = await client.query(
+        `SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+        [userId]
+      );
+      const smsRes = await client.query(
+        `SELECT * FROM (
+           SELECT * FROM admin_sms_messages
+           WHERE player_id = $1
+           ORDER BY created_at DESC
+           LIMIT 100
+         ) sub ORDER BY created_at ASC`,
+        [userId]
+      );
+
+      let supportTickets: SupportTicket[] | undefined;
+      let paymentSettings: PaymentSettings | undefined;
+      let platformConfig: PlatformConfig | undefined;
+
+      if (includeMeExtras) {
+        const tickRes = await client.query(
+          `SELECT * FROM support_tickets WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 50`,
+          [userId]
+        );
+        supportTickets = tickRes.rows.map((r) => this.mapTicketRow(r));
+        const settingsRes = await client.query(
+          `SELECT key, value FROM platform_settings WHERE key IN ('payment_settings', 'platform_config')`
+        );
+        paymentSettings = DEFAULT_PAYMENT_SETTINGS;
+        platformConfig = DEFAULT_PLATFORM_CONFIG;
+        for (const sr of settingsRes.rows) {
+          if (sr.key === 'payment_settings' && sr.value) {
+            paymentSettings = {
+              ...DEFAULT_PAYMENT_SETTINGS,
+              ...(sr.value as Partial<PaymentSettings>)
+            };
+          } else if (sr.key === 'platform_config' && sr.value) {
+            platformConfig = sanitizePlatformConfig(sr.value as Partial<PlatformConfig>);
+          }
+        }
+      }
+
+      return {
+        user,
+        transactions: txRes.rows.map((r) => this.mapTransactionRow(r)),
+        matchHistory: matchRes.rows.map((r) => this.mapMatchRow(r)),
+        notifications: notifRes.rows.map((r) => this.mapNotificationRow(r)),
+        smsMessages: smsRes.rows.map((r) => this.mapSmsRow(r)),
+        ...(includeMeExtras ? { supportTickets, paymentSettings, platformConfig } : {})
+      };
+    });
   }
 
   async getRankingList(): Promise<RankingPlayer[]> {
@@ -1950,6 +2595,7 @@ class DatabaseRepository {
         tx.status = 'Confirmado';
         tx.notes = `Pagamento real confirmado. Tabuleiro "${tx.themeName || tx.themeId}" desbloqueado!`;
         tx.updatedAt = formatDatePtAo(new Date());
+        this.saveMemoryArchive();
         return { ok: true, user: u ? this.sanitizeUser(u) : null, transaction: tx };
       }
 
@@ -1960,6 +2606,7 @@ class DatabaseRepository {
       tx.status = 'Confirmado';
       tx.notes = 'Aprovado pelo Administrador N';
       tx.updatedAt = formatDatePtAo(new Date());
+      this.saveMemoryArchive();
       return { ok: true, user: u ? this.sanitizeUser(u) : null, transaction: tx };
     }
 
@@ -2026,6 +2673,7 @@ class DatabaseRepository {
       tx.status = 'Rejeitado';
       tx.notes = 'Comprovativo inválido ou pagamento não confirmado';
       tx.updatedAt = formatDatePtAo(new Date());
+      this.saveMemoryArchive();
       return { ok: true, transaction: tx };
     }
 
@@ -2052,6 +2700,7 @@ class DatabaseRepository {
       tx.status = 'Pago';
       tx.notes = 'Transferência liquidada pela tesouraria';
       tx.updatedAt = formatDatePtAo(new Date());
+      this.saveMemoryArchive();
       return { ok: true, user: u ? this.sanitizeUser(u) : null, transaction: tx };
     }
 
@@ -2100,6 +2749,7 @@ class DatabaseRepository {
       tx.status = 'Rejeitado';
       tx.notes = 'Dados bancários ou de carteira incorretos (saldo devolvido)';
       tx.updatedAt = formatDatePtAo(new Date());
+      this.saveMemoryArchive();
       return { ok: true, user: u ? this.sanitizeUser(u) : null, transaction: tx };
     }
 
@@ -2163,11 +2813,76 @@ class DatabaseRepository {
     return res.rows[0] ? this.mapUserRow(res.rows[0]) : null;
   }
 
+  async adminSetUserCategory(params: {
+    userId: string;
+    category: PlayerCategory;
+    changedBy: string;
+  }): Promise<{ ok: true; user: User; log: CategoryChangeLog | null } | { ok: false; error: string }> {
+    if (!VALID_PLAYER_CATEGORIES.includes(params.category)) {
+      return { ok: false, error: 'Categoria inválida.' };
+    }
+    const changedBy = (params.changedBy || 'Administrador N').trim().slice(0, 100);
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+
+    if (!this.pool) {
+      const u = this.memUsers.get(params.userId);
+      if (!u) return { ok: false, error: 'Jogador não encontrado.' };
+      const fromCategory = u.category;
+      if (fromCategory === params.category) {
+        return { ok: true, user: this.sanitizeUser(u), log: null };
+      }
+      u.category = params.category;
+      const log: CategoryChangeLog = {
+        id: `cat_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        userId: u.id,
+        userName: u.name,
+        fromCategory,
+        toCategory: params.category,
+        changedBy,
+        changedAt: nowStr,
+        changedAtIso: now.toISOString()
+      };
+      this.memCategoryHistory.unshift(log);
+      this.saveMemoryArchive();
+      return { ok: true, user: this.sanitizeUser(u), log };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const curRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [params.userId]);
+      const row = curRes.rows[0];
+      if (!row) return { ok: false, error: 'Jogador não encontrado.' };
+      const fromCategory = (row.category as PlayerCategory) || 'Bronze';
+      if (fromCategory === params.category) {
+        return { ok: true, user: this.mapUserRow(row), log: null };
+      }
+
+      const updRes = await client.query(
+        `UPDATE users SET category = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [params.userId, params.category]
+      );
+      const logId = `cat_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+      const logRes = await client.query(
+        `INSERT INTO category_history (id, user_id, user_name, from_category, to_category, changed_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING *`,
+        [logId, params.userId, String(row.name), fromCategory, params.category, changedBy]
+      );
+
+      return {
+        ok: true,
+        user: this.mapUserRow(updRes.rows[0]),
+        log: this.mapCategoryHistoryRow(logRes.rows[0])
+      };
+    });
+  }
+
   async adminSetUserWithdrawAccess(params: {
     userId: string;
     enabled: boolean;
     amount?: number;
     currency?: Currency;
+    creditBalance?: boolean;
     reason?: string;
     grantedBy?: string;
   }): Promise<
@@ -2176,24 +2891,28 @@ class DatabaseRepository {
   > {
     const currency: Currency = params.currency === 'USDT' ? 'USDT' : 'KZ';
     const rawAmount = Number(params.amount || 0);
-    const hasCredit = params.enabled && Number.isFinite(rawAmount) && rawAmount > 0;
-    const creditAmount = hasCredit
-      ? currency === 'KZ'
-        ? Math.round(rawAmount)
-        : Number(rawAmount.toFixed(4))
-      : 0;
+    const shouldCredit = Boolean(params.enabled && params.creditBalance && Number.isFinite(rawAmount) && rawAmount > 0);
+    const fixedRequestedAmount =
+      params.enabled && Number.isFinite(rawAmount) && rawAmount > 0
+        ? currency === 'KZ'
+          ? Math.round(rawAmount)
+          : Number(rawAmount.toFixed(4))
+        : 0;
 
-    if (hasCredit && currency === 'KZ' && creditAmount > 5_000_000) {
+    if (fixedRequestedAmount > 0 && currency === 'KZ' && fixedRequestedAmount > 5_000_000) {
       return { ok: false, error: 'Valor máximo permitido é 5.000.000 Kz.' };
     }
-    if (hasCredit && currency === 'USDT' && creditAmount > 5_000) {
+    if (fixedRequestedAmount > 0 && currency === 'USDT' && fixedRequestedAmount > 5_000) {
       return { ok: false, error: 'Valor máximo permitido é 5.000 USDT.' };
     }
 
     const grantedBy = (params.grantedBy || 'Administrador N').trim().slice(0, 100);
     const cleanReason =
       (params.reason || '').trim().slice(0, 200) || 'Saque liberado pela administração';
-    const nowStr = formatDatePtAo(new Date());
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+    const grantedAtIso = now.toISOString();
+    const expiresAtIso = new Date(now.getTime() + MAX_WITHDRAW_GRANT_MS).toISOString();
 
     if (!this.pool) {
       const u = this.memUsers.get(params.userId);
@@ -2202,15 +2921,23 @@ class DatabaseRepository {
         return { ok: false, error: 'Não é possível enviar saque para um utilizador suspenso.' };
       }
 
-      u.withdrawEnabled = Boolean(params.enabled);
       let tx: Transaction | null = null;
       let notif: AppNotification | null = null;
 
-      if (hasCredit) {
+      if (!params.enabled) {
+        u.withdrawEnabled = false;
+        u.withdrawAllowedAmount = null;
+        u.withdrawAllowedCurrency = null;
+        u.withdrawGrantedAt = null;
+        u.withdrawExpiresAt = null;
+        return { ok: true, user: this.sanitizeUser(u), transaction: null, notification: null };
+      }
+
+      if (shouldCredit) {
         if (currency === 'KZ') {
-          u.kzBalance = Number((u.kzBalance + creditAmount).toFixed(2));
+          u.kzBalance = Number((u.kzBalance + fixedRequestedAmount).toFixed(2));
         } else {
-          u.usdtBalance = Number((u.usdtBalance + creditAmount).toFixed(4));
+          u.usdtBalance = Number((u.usdtBalance + fixedRequestedAmount).toFixed(4));
         }
         tx = {
           id: `tx_saq_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -2218,7 +2945,7 @@ class DatabaseRepository {
           userName: u.name,
           type: 'bonus',
           currency,
-          amount: creditAmount,
+          amount: fixedRequestedAmount,
           fee: 0,
           status: 'Confirmado',
           method: 'MULTICAIXA_EXPRESS',
@@ -2227,28 +2954,44 @@ class DatabaseRepository {
           reason: cleanReason,
           grantedBy,
           createdAt: nowStr,
+          createdAtIso: grantedAtIso,
           updatedAt: nowStr
         };
         this.memTransactions.unshift(tx);
+        this.saveMemoryArchive();
       }
 
-      if (params.enabled) {
-        const formattedVal = hasCredit
-          ? `${creditAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`
-          : '';
-        notif = {
-          id: `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-          userId: u.id,
-          title: 'Saque Disponível!',
-          body: hasCredit
-            ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque na sua tela.`
-            : 'O Administrador liberou o botão de Saque na sua tela para levantar os seus ganhos.',
-          type: 'bonus',
-          read: false,
-          createdAt: nowStr
-        };
-        this.memNotifications.unshift(notif);
+      const fallbackBal = currency === 'KZ' ? u.kzBalance : u.usdtBalance;
+      const finalAllowedAmount =
+        fixedRequestedAmount > 0
+          ? fixedRequestedAmount
+          : currency === 'KZ'
+          ? Math.floor(fallbackBal)
+          : Number(fallbackBal.toFixed(4));
+
+      if (!Number.isFinite(finalAllowedAmount) || finalAllowedAmount <= 0) {
+        return { ok: false, error: `Defina um valor válido em ${currency} para liberar no botão Sacar Valor.` };
       }
+
+      u.withdrawEnabled = true;
+      u.withdrawAllowedAmount = finalAllowedAmount;
+      u.withdrawAllowedCurrency = currency;
+      u.withdrawGrantedAt = grantedAtIso;
+      u.withdrawExpiresAt = expiresAtIso;
+
+      const formattedVal = `${finalAllowedAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`;
+      notif = {
+        id: `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        userId: u.id,
+        title: 'Saque Disponível (24h)!',
+        body: shouldCredit
+          ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque de ${formattedVal} por 24 horas.`
+          : `O Administrador liberou o botão de Saque no valor fixo de ${formattedVal} por 24 horas.`,
+        type: 'bonus',
+        read: false,
+        createdAt: nowStr
+      };
+      this.memNotifications.unshift(notif);
 
       return { ok: true, user: this.sanitizeUser(u), transaction: tx, notification: notif };
     }
@@ -2263,22 +3006,76 @@ class DatabaseRepository {
         return { ok: false, error: 'Não é possível enviar saque para um utilizador suspenso.' };
       }
 
+      if (!params.enabled) {
+        const cleared = await client.query(
+          `UPDATE users
+           SET withdraw_enabled = false,
+               withdraw_allowed_amount = NULL,
+               withdraw_allowed_currency = NULL,
+               withdraw_granted_at = NULL,
+               withdraw_expires_at = NULL,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [params.userId]
+        );
+        return {
+          ok: true,
+          user: this.mapUserRow(cleared.rows[0]),
+          transaction: null,
+          notification: null
+        };
+      }
+
+      const fallbackBal =
+        currency === 'USDT' ? Number(row.usdt_balance ?? 0) : Number(row.kz_balance ?? 0);
+      const finalAllowedAmount =
+        fixedRequestedAmount > 0
+          ? fixedRequestedAmount
+          : currency === 'KZ'
+          ? Math.floor(fallbackBal)
+          : Number(fallbackBal.toFixed(4));
+
+      if (!Number.isFinite(finalAllowedAmount) || finalAllowedAmount <= 0) {
+        return {
+          ok: false,
+          error: `Defina um valor válido em ${currency} para liberar no botão Sacar Valor.`
+        };
+      }
+
       let uUpd;
-      if (hasCredit) {
+      if (shouldCredit) {
         const balCol = currency === 'USDT' ? 'usdt_balance' : 'kz_balance';
         uUpd = await client.query(
-          `UPDATE users SET ${balCol} = ${balCol} + $2, withdraw_enabled = true, updated_at = NOW() WHERE id = $1 RETURNING *`,
-          [params.userId, creditAmount]
+          `UPDATE users
+           SET ${balCol} = ${balCol} + $2,
+               withdraw_enabled = true,
+               withdraw_allowed_amount = $3,
+               withdraw_allowed_currency = $4,
+               withdraw_granted_at = $5::timestamptz,
+               withdraw_expires_at = $6::timestamptz,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [params.userId, finalAllowedAmount, finalAllowedAmount, currency, grantedAtIso, expiresAtIso]
         );
       } else {
         uUpd = await client.query(
-          `UPDATE users SET withdraw_enabled = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
-          [params.userId, Boolean(params.enabled)]
+          `UPDATE users
+           SET withdraw_enabled = true,
+               withdraw_allowed_amount = $2,
+               withdraw_allowed_currency = $3,
+               withdraw_granted_at = $4::timestamptz,
+               withdraw_expires_at = $5::timestamptz,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [params.userId, finalAllowedAmount, currency, grantedAtIso, expiresAtIso]
         );
       }
 
       let tx: Transaction | null = null;
-      if (hasCredit) {
+      if (shouldCredit) {
         const txId = `tx_saq_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
         const txIns = await client.query(
           `INSERT INTO transactions (
@@ -2290,7 +3087,7 @@ class DatabaseRepository {
             params.userId,
             String(row.name),
             currency,
-            creditAmount,
+            finalAllowedAmount,
             `SAQ-${Date.now().toString().slice(-6)}`,
             `${cleanReason} (Por: ${grantedBy})`,
             cleanReason,
@@ -2300,23 +3097,18 @@ class DatabaseRepository {
         tx = this.mapTransactionRow(txIns.rows[0]);
       }
 
-      let notif: AppNotification | null = null;
-      if (params.enabled) {
-        const notifId = `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-        const formattedVal = hasCredit
-          ? `${creditAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`
-          : '';
-        const body = hasCredit
-          ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque na sua tela.`
-          : 'O Administrador liberou o botão de Saque na sua tela para levantar os seus ganhos.';
-        const notifIns = await client.query(
-          `INSERT INTO notifications (id, user_id, title, body, type, is_read)
-           VALUES ($1, $2, 'Saque Disponível!', $3, 'bonus', false)
-           RETURNING *`,
-          [notifId, params.userId, body]
-        );
-        notif = this.mapNotificationRow(notifIns.rows[0]);
-      }
+      const notifId = `ntf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+      const formattedVal = `${finalAllowedAmount.toLocaleString('pt-AO')} ${currency === 'KZ' ? 'Kz' : 'USDT'}`;
+      const body = shouldCredit
+        ? `O Administrador enviou ${formattedVal} e liberou o botão de Saque de ${formattedVal} por 24 horas.`
+        : `O Administrador liberou o botão de Saque no valor fixo de ${formattedVal} por 24 horas.`;
+      const notifIns = await client.query(
+        `INSERT INTO notifications (id, user_id, title, body, type, is_read)
+         VALUES ($1, $2, 'Saque Disponível (24h)!', $3, 'bonus', false)
+         RETURNING *`,
+        [notifId, params.userId, body]
+      );
+      const notif = this.mapNotificationRow(notifIns.rows[0]);
 
       return {
         ok: true,
@@ -2324,6 +3116,807 @@ class DatabaseRepository {
         transaction: tx,
         notification: notif
       };
+    });
+  }
+
+  async adminAdjustPlayerEarnings(params: {
+    userId: string;
+    newEarnedKz: number;
+    newKzBalance?: number;
+    newWins?: number;
+    reason: string;
+    adjustedBy: string;
+    invalidateMatchIds?: string[];
+  }): Promise<{ ok: true; user: User; log: EarningsAdjustmentLog } | { ok: false; error: string }> {
+    const cleanTargetKz = Math.max(0, Math.round(Number(params.newEarnedKz)));
+    if (!Number.isFinite(cleanTargetKz) || cleanTargetKz > 500_000_000) {
+      return { ok: false, error: 'Valor de ganhos inválido.' };
+    }
+    const hasBalanceTarget =
+      params.newKzBalance !== undefined &&
+      params.newKzBalance !== null &&
+      Number.isFinite(Number(params.newKzBalance));
+    const cleanTargetBalanceKz = hasBalanceTarget
+      ? Math.max(0, Math.round(Number(params.newKzBalance)))
+      : null;
+    if (cleanTargetBalanceKz !== null && cleanTargetBalanceKz > 500_000_000) {
+      return { ok: false, error: 'Valor de saldo real inválido.' };
+    }
+    const cleanReason =
+      (params.reason || '').trim().slice(0, 240) || 'Ajuste administrativo de ganhos válidos';
+    const adjustedBy = (params.adjustedBy || 'Administrador N').trim().slice(0, 100);
+    const invalidateIds = Array.isArray(params.invalidateMatchIds)
+      ? params.invalidateMatchIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+    const nowIso = now.toISOString();
+    const logId = `adj_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+
+    if (!this.pool) {
+      const u = this.memUsers.get(params.userId);
+      if (!u) return { ok: false, error: 'Jogador não encontrado.' };
+
+      const prevEarned = Number(u.totalEarnedKz ?? 0);
+      const prevBalanceKz = Number(u.kzBalance ?? 0);
+      const prevWins = Number(u.wins ?? 0);
+      const origEarned = u.originalEarnedKz ?? prevEarned;
+      const origWins = u.originalWins ?? prevWins;
+      u.originalEarnedKz = origEarned;
+      u.originalWins = origWins;
+
+      const invalidatedNow: string[] = [];
+      for (const m of this.memMatches) {
+        if (invalidateIds.includes(m.id) && !m.isInvalid) {
+          m.isInvalid = true;
+          m.invalidationReason = cleanReason;
+          m.invalidatedBy = adjustedBy;
+          m.invalidatedAt = nowStr;
+          invalidatedNow.push(m.id);
+        }
+      }
+
+      const validMatchesForUser = this.memMatches.filter(
+        (m) => !m.isInvalid && m.players.some((p) => p.userId === u.id)
+      );
+      const computedValidWins = validMatchesForUser.filter((m) => m.winnerUserId === u.id).length;
+      const finalWins =
+        params.newWins !== undefined && Number.isFinite(Number(params.newWins))
+          ? Math.max(0, Math.round(Number(params.newWins)))
+          : invalidateIds.length > 0
+          ? computedValidWins
+          : prevWins;
+
+      u.totalEarnedKz = cleanTargetKz;
+      if (cleanTargetBalanceKz !== null) {
+        u.kzBalance = cleanTargetBalanceKz;
+      }
+      u.wins = finalWins;
+      if (invalidatedNow.length > 0) {
+        u.matchesPlayed = Math.max(finalWins + u.losses, validMatchesForUser.length);
+      }
+
+      const log: EarningsAdjustmentLog = {
+        id: logId,
+        userId: u.id,
+        userName: u.name,
+        previousEarnedKz: prevEarned,
+        newEarnedKz: cleanTargetKz,
+        originalEarnedKz: origEarned,
+        previousBalanceKz: cleanTargetBalanceKz !== null ? prevBalanceKz : null,
+        newBalanceKz: cleanTargetBalanceKz,
+        previousWins: prevWins,
+        newWins: finalWins,
+        invalidatedMatchIds: invalidatedNow,
+        reason: cleanReason,
+        adjustedBy,
+        createdAt: nowStr,
+        createdAtIso: nowIso
+      };
+      this.memEarningsAdjustments.unshift(log);
+      this.saveMemoryArchive();
+      return { ok: true, user: this.sanitizeUser(u), log };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const uRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [params.userId]);
+      const row = uRes.rows[0];
+      if (!row) return { ok: false, error: 'Jogador não encontrado.' };
+
+      const prevEarned = Number(row.total_earned_kz ?? 0);
+      const prevBalanceKz = Number(row.kz_balance ?? 0);
+      const prevWins = Number(row.wins ?? 0);
+      const origEarned =
+        row.original_earned_kz !== null && row.original_earned_kz !== undefined
+          ? Number(row.original_earned_kz)
+          : prevEarned;
+      const origWins =
+        row.original_wins !== null && row.original_wins !== undefined
+          ? Number(row.original_wins)
+          : prevWins;
+
+      const invalidatedNow: string[] = [];
+      for (const mid of invalidateIds) {
+        const invRes = await client.query(
+          `UPDATE match_history
+           SET is_invalid = true,
+               invalidation_reason = $2,
+               invalidated_by = $3,
+               invalidated_at = NOW()
+           WHERE id = $1 AND is_invalid = false
+           RETURNING id`,
+          [mid, cleanReason, adjustedBy]
+        );
+        if (invRes.rows[0]?.id) invalidatedNow.push(String(invRes.rows[0].id));
+      }
+
+      const validWinCountRes = await client.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE winner_user_id = $1)::int AS valid_wins,
+           COUNT(*)::int AS valid_matches
+         FROM match_history
+         WHERE is_invalid = false
+           AND EXISTS (
+             SELECT 1 FROM jsonb_array_elements(players) elem
+             WHERE elem->>'userId' = $1
+           )`,
+        [params.userId]
+      );
+      const computedValidWins = Number(validWinCountRes.rows[0]?.valid_wins ?? prevWins);
+      const finalWins =
+        params.newWins !== undefined && Number.isFinite(Number(params.newWins))
+          ? Math.max(0, Math.round(Number(params.newWins)))
+          : invalidatedNow.length > 0
+          ? computedValidWins
+          : prevWins;
+
+      const finalMatchesPlayed =
+        invalidatedNow.length > 0
+          ? Math.max(finalWins + Number(row.losses ?? 0), Number(validWinCountRes.rows[0]?.valid_matches ?? 0))
+          : Number(row.matches_played ?? 0);
+      const finalBalanceKz = cleanTargetBalanceKz !== null ? cleanTargetBalanceKz : prevBalanceKz;
+
+      const uUpd = await client.query(
+        `UPDATE users
+         SET total_earned_kz = $2,
+             kz_balance = $3,
+             wins = $4,
+             matches_played = $5,
+             original_earned_kz = COALESCE(original_earned_kz, $6),
+             original_wins = COALESCE(original_wins, $7),
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [params.userId, cleanTargetKz, finalBalanceKz, finalWins, finalMatchesPlayed, origEarned, origWins]
+      );
+
+      const logIns = await client.query(
+        `INSERT INTO earnings_adjustments (
+          id, user_id, user_name, previous_earned_kz, new_earned_kz, original_earned_kz,
+          previous_balance_kz, new_balance_kz, previous_wins, new_wins, invalidated_match_ids, reason, adjusted_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
+        RETURNING *`,
+        [
+          logId,
+          params.userId,
+          String(row.name),
+          prevEarned,
+          cleanTargetKz,
+          origEarned,
+          cleanTargetBalanceKz !== null ? prevBalanceKz : null,
+          cleanTargetBalanceKz,
+          prevWins,
+          finalWins,
+          JSON.stringify(invalidatedNow),
+          cleanReason,
+          adjustedBy
+        ]
+      );
+
+      return {
+        ok: true,
+        user: this.mapUserRow(uUpd.rows[0]),
+        log: this.mapEarningsAdjustmentRow(logIns.rows[0])
+      };
+    });
+  }
+
+  async adminSetMatchInvalidity(params: {
+    matchId: string;
+    isInvalid: boolean;
+    reason?: string;
+    adminName: string;
+  }): Promise<{ ok: true; match: MatchHistoryEntry; affectedUsers: User[] } | { ok: false; error: string }> {
+    const cleanReason =
+      (params.reason || '').trim().slice(0, 240) ||
+      (params.isInvalid ? 'Uso abusivo do botão Recomeçar' : 'Revalidada pela administração');
+    const adminName = (params.adminName || 'Administrador N').trim().slice(0, 100);
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+
+    if (!this.pool) {
+      const m = this.memMatches.find((x) => x.id === params.matchId);
+      if (!m) return { ok: false, error: 'Partida não encontrada.' };
+      if (Boolean(m.isInvalid) === Boolean(params.isInvalid)) {
+        return { ok: true, match: m, affectedUsers: [] };
+      }
+
+      m.isInvalid = params.isInvalid;
+      m.invalidationReason = params.isInvalid ? cleanReason : null;
+      m.invalidatedBy = params.isInvalid ? adminName : null;
+      m.invalidatedAt = params.isInvalid ? nowStr : null;
+
+      const affected: User[] = [];
+      for (const p of m.players) {
+        if (p.isBot) continue;
+        const u = this.memUsers.get(p.userId);
+        if (!u) continue;
+        const prevEarned = u.totalEarnedKz;
+        const prevWins = u.wins;
+        if (u.originalEarnedKz === null || u.originalEarnedKz === undefined) u.originalEarnedKz = prevEarned;
+        if (u.originalWins === null || u.originalWins === undefined) u.originalWins = prevWins;
+
+        const isWinner = m.winnerUserId === p.userId;
+        const delta = params.isInvalid ? -1 : 1;
+        u.matchesPlayed = Math.max(0, u.matchesPlayed + delta);
+        if (isWinner) {
+          u.wins = Math.max(0, u.wins + delta);
+          if (!m.isDemo && m.currency === 'KZ' && m.prizePool > 0) {
+            u.totalEarnedKz = Math.max(0, Number((u.totalEarnedKz + delta * m.prizePool).toFixed(2)));
+          }
+          if (params.isInvalid) {
+            this.memEarningsAdjustments.unshift({
+              id: `adj_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId: u.id,
+              userName: u.name,
+              previousEarnedKz: prevEarned,
+              newEarnedKz: u.totalEarnedKz,
+              originalEarnedKz: u.originalEarnedKz,
+              previousWins: prevWins,
+              newWins: u.wins,
+              invalidatedMatchIds: [m.id],
+              reason: cleanReason,
+              adjustedBy: adminName,
+              createdAt: nowStr,
+              createdAtIso: now.toISOString()
+            });
+          }
+        } else {
+          u.losses = Math.max(0, u.losses + delta);
+        }
+        affected.push(this.sanitizeUser(u));
+      }
+
+      this.saveMemoryArchive();
+      return { ok: true, match: m, affectedUsers: affected };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const curRes = await client.query(`SELECT * FROM match_history WHERE id = $1 FOR UPDATE`, [
+        params.matchId
+      ]);
+      const row = curRes.rows[0];
+      if (!row) return { ok: false, error: 'Partida não encontrada.' };
+      if (Boolean(row.is_invalid) === Boolean(params.isInvalid)) {
+        return { ok: true, match: this.mapMatchRow(row), affectedUsers: [] };
+      }
+
+      const updMatchRes = await client.query(
+        `UPDATE match_history
+         SET is_invalid = $2,
+             invalidation_reason = $3,
+             invalidated_by = $4,
+             invalidated_at = CASE WHEN $2 THEN NOW() ELSE NULL END
+         WHERE id = $1
+         RETURNING *`,
+        [
+          params.matchId,
+          params.isInvalid,
+          params.isInvalid ? cleanReason : null,
+          params.isInvalid ? adminName : null
+        ]
+      );
+      const updatedMatch = this.mapMatchRow(updMatchRes.rows[0]);
+
+      const affectedUsers: User[] = [];
+      const delta = params.isInvalid ? -1 : 1;
+
+      for (const p of updatedMatch.players) {
+        if (p.isBot) continue;
+        const uRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [p.userId]);
+        const uRow = uRes.rows[0];
+        if (!uRow) continue;
+
+        const prevEarned = Number(uRow.total_earned_kz ?? 0);
+        const prevWins = Number(uRow.wins ?? 0);
+        const origEarned =
+          uRow.original_earned_kz !== null && uRow.original_earned_kz !== undefined
+            ? Number(uRow.original_earned_kz)
+            : prevEarned;
+        const origWins =
+          uRow.original_wins !== null && uRow.original_wins !== undefined
+            ? Number(uRow.original_wins)
+            : prevWins;
+
+        const isWinner = updatedMatch.winnerUserId === p.userId;
+        const nextMatches = Math.max(0, Number(uRow.matches_played ?? 0) + delta);
+        const nextWins = isWinner ? Math.max(0, prevWins + delta) : prevWins;
+        const nextLosses = !isWinner
+          ? Math.max(0, Number(uRow.losses ?? 0) + delta)
+          : Number(uRow.losses ?? 0);
+        const kzDelta =
+          isWinner && !updatedMatch.isDemo && updatedMatch.currency === 'KZ' && updatedMatch.prizePool > 0
+            ? delta * updatedMatch.prizePool
+            : 0;
+        const nextEarnedKz = Math.max(0, Number((prevEarned + kzDelta).toFixed(2)));
+
+        const uUpd = await client.query(
+          `UPDATE users
+           SET matches_played = $2,
+               wins = $3,
+               losses = $4,
+               total_earned_kz = $5,
+               original_earned_kz = COALESCE(original_earned_kz, $6),
+               original_wins = COALESCE(original_wins, $7),
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [p.userId, nextMatches, nextWins, nextLosses, nextEarnedKz, origEarned, origWins]
+        );
+        affectedUsers.push(this.mapUserRow(uUpd.rows[0]));
+
+        if (params.isInvalid && isWinner) {
+          await client.query(
+            `INSERT INTO earnings_adjustments (
+              id, user_id, user_name, previous_earned_kz, new_earned_kz, original_earned_kz,
+              previous_wins, new_wins, invalidated_match_ids, reason, adjusted_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+            [
+              `adj_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              p.userId,
+              String(uRow.name),
+              prevEarned,
+              nextEarnedKz,
+              origEarned,
+              prevWins,
+              nextWins,
+              JSON.stringify([updatedMatch.id]),
+              cleanReason,
+              adminName
+            ]
+          );
+        }
+      }
+
+      return { ok: true, match: updatedMatch, affectedUsers };
+    });
+  }
+
+  async adminTogglePlayerTheme(params: {
+    userId: string;
+    themeId: BoardThemeId;
+    unlocked: boolean;
+    grantedBy: string;
+  }): Promise<{ ok: true; user: User; log: ThemeGrantLog } | { ok: false; error: string }> {
+    if (params.themeId === 'classic' || !(params.themeId in PREMIUM_BOARD_THEME_NAMES)) {
+      return { ok: false, error: 'Tabuleiro premium inválido.' };
+    }
+    const themeName = PREMIUM_BOARD_THEME_NAMES[params.themeId];
+    const grantedBy = (params.grantedBy || 'Administrador N').trim().slice(0, 100);
+    const action: 'GRANT' | 'REVOKE' = params.unlocked ? 'GRANT' : 'REVOKE';
+    const now = new Date();
+    const nowStr = formatDatePtAo(now);
+    const logId = `tgrant_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+
+    if (!this.pool) {
+      const u = this.memUsers.get(params.userId);
+      if (!u) return { ok: false, error: 'Jogador não encontrado.' };
+
+      const curThemes = Array.isArray(u.unlockedThemes) ? [...u.unlockedThemes] : ['classic' as BoardThemeId];
+      if (!curThemes.includes('classic')) curThemes.unshift('classic');
+      const nextThemes: BoardThemeId[] = params.unlocked
+        ? curThemes.includes(params.themeId)
+          ? curThemes
+          : [...curThemes, params.themeId]
+        : curThemes.filter((t) => t !== params.themeId);
+      if (!nextThemes.includes('classic')) nextThemes.unshift('classic');
+
+      u.unlockedThemes = nextThemes;
+      if (!params.unlocked && u.selectedTheme === params.themeId) {
+        u.selectedTheme = 'classic';
+      }
+
+      const log: ThemeGrantLog = {
+        id: logId,
+        userId: u.id,
+        userName: u.name,
+        themeId: params.themeId,
+        themeName,
+        action,
+        grantedBy,
+        createdAt: nowStr,
+        createdAtIso: now.toISOString()
+      };
+      this.memThemeGrantHistory.unshift(log);
+      this.saveMemoryArchive();
+      return { ok: true, user: this.sanitizeUser(u), log };
+    }
+
+    return this.withPgTransaction(async (client) => {
+      const uRes = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [params.userId]);
+      const row = uRes.rows[0];
+      if (!row) return { ok: false, error: 'Jogador não encontrado.' };
+
+      const curThemes: BoardThemeId[] = Array.isArray(row.unlocked_themes)
+        ? [...(row.unlocked_themes as BoardThemeId[])]
+        : ['classic'];
+      if (!curThemes.includes('classic')) curThemes.unshift('classic');
+      const nextThemes: BoardThemeId[] = params.unlocked
+        ? curThemes.includes(params.themeId)
+          ? curThemes
+          : [...curThemes, params.themeId]
+        : curThemes.filter((t) => t !== params.themeId);
+      if (!nextThemes.includes('classic')) nextThemes.unshift('classic');
+
+      const nextSelectedTheme =
+        !params.unlocked && row.selected_theme === params.themeId
+          ? 'classic'
+          : String(row.selected_theme || 'classic');
+
+      const uUpd = await client.query(
+        `UPDATE users
+         SET unlocked_themes = $2::jsonb,
+             selected_theme = $3,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [params.userId, JSON.stringify(nextThemes), nextSelectedTheme]
+      );
+
+      const logIns = await client.query(
+        `INSERT INTO theme_grant_history (id, user_id, user_name, theme_id, theme_name, action, granted_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [logId, params.userId, String(row.name), params.themeId, themeName, action, grantedBy]
+      );
+
+      return {
+        ok: true,
+        user: this.mapUserRow(uUpd.rows[0]),
+        log: this.mapThemeGrantRow(logIns.rows[0])
+      };
+    });
+  }
+
+  private async applyInitialJonilsonCompliance(): Promise<void> {
+    const complianceReason = 'Uso abusivo do botão Recomeçar';
+    const balanceReason = 'Uso abusivo do botão Recomeçar — Ajuste de saldo real para 2.000 Kz';
+    const adminActor = 'Administrador N';
+
+    if (!this.pool) {
+      const v1Done = this.memAppliedMigrations.has(JONILSON_COMPLIANCE_KEY);
+      const v2Done = this.memAppliedMigrations.has(JONILSON_BALANCE_COMPLIANCE_KEY);
+      if (v1Done && v2Done) return;
+
+      const jonilsons = Array.from(this.memUsers.values()).filter((u) =>
+        u.name.toLowerCase().includes('jonilson')
+      );
+      if (jonilsons.length === 0) return;
+
+      const now = new Date();
+      const nowStr = formatDatePtAo(now);
+      for (const u of jonilsons) {
+        if (!v1Done) {
+          if (u.category !== 'Diamante') {
+            const prevCat = u.category;
+            u.category = 'Diamante';
+            this.memCategoryHistory.unshift({
+              id: `cat_init_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId: u.id,
+              userName: u.name,
+              fromCategory: prevCat,
+              toCategory: 'Diamante',
+              changedBy: adminActor,
+              changedAt: nowStr,
+              changedAtIso: now.toISOString()
+            });
+          }
+
+          const prevEarned = Number(u.totalEarnedKz ?? 0);
+          const prevBal = Number(u.kzBalance ?? 0);
+          const prevWins = Number(u.wins ?? 0);
+          if (u.originalEarnedKz === null || u.originalEarnedKz === undefined) {
+            u.originalEarnedKz = prevEarned;
+          }
+          if (u.originalWins === null || u.originalWins === undefined) {
+            u.originalWins = prevWins;
+          }
+
+          const roomCounts = new Map<string, number>();
+          for (const m of this.memMatches) {
+            if (m.players.some((p) => p.userId === u.id)) {
+              roomCounts.set(m.roomId, (roomCounts.get(m.roomId) || 0) + 1);
+            }
+          }
+
+          const invalidatedIds: string[] = [];
+          for (const m of this.memMatches) {
+            if (m.winnerUserId === u.id && !m.isDemo && (roomCounts.get(m.roomId) || 0) > 1 && !m.isInvalid) {
+              m.isInvalid = true;
+              m.invalidationReason = complianceReason;
+              m.invalidatedBy = adminActor;
+              m.invalidatedAt = nowStr;
+              invalidatedIds.push(m.id);
+            }
+          }
+
+          const validMatches = this.memMatches.filter(
+            (m) => !m.isInvalid && m.players.some((p) => p.userId === u.id)
+          );
+          const validWins = validMatches.filter((m) => m.winnerUserId === u.id).length;
+          u.totalEarnedKz = 2000;
+          u.kzBalance = 2000;
+          if (invalidatedIds.length > 0) {
+            u.wins = validWins;
+            u.matchesPlayed = Math.max(validWins + u.losses, validMatches.length);
+          }
+
+          this.memEarningsAdjustments.unshift({
+            id: `adj_init_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            userId: u.id,
+            userName: u.name,
+            previousEarnedKz: prevEarned,
+            newEarnedKz: 2000,
+            originalEarnedKz: u.originalEarnedKz,
+            previousBalanceKz: prevBal,
+            newBalanceKz: 2000,
+            previousWins: prevWins,
+            newWins: u.wins,
+            invalidatedMatchIds: invalidatedIds,
+            reason: balanceReason,
+            adjustedBy: adminActor,
+            createdAt: nowStr,
+            createdAtIso: now.toISOString()
+          });
+        } else if (!v2Done) {
+          const prevBal = Number(u.kzBalance ?? 0);
+          const prevEarned = Number(u.totalEarnedKz ?? 0);
+          u.totalEarnedKz = 2000;
+          u.kzBalance = 2000;
+          this.memEarningsAdjustments.unshift({
+            id: `adj_bal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            userId: u.id,
+            userName: u.name,
+            previousEarnedKz: prevEarned,
+            newEarnedKz: 2000,
+            originalEarnedKz: u.originalEarnedKz ?? prevEarned,
+            previousBalanceKz: prevBal,
+            newBalanceKz: 2000,
+            previousWins: u.wins,
+            newWins: u.wins,
+            invalidatedMatchIds: [],
+            reason: balanceReason,
+            adjustedBy: adminActor,
+            createdAt: nowStr,
+            createdAtIso: now.toISOString()
+          });
+        }
+      }
+
+      this.memAppliedMigrations.add(JONILSON_COMPLIANCE_KEY);
+      this.memAppliedMigrations.add(JONILSON_BALANCE_COMPLIANCE_KEY);
+      this.saveMemoryArchive();
+      return;
+    }
+
+    const doneRes = await this.pool.query(
+      `SELECT key FROM platform_settings WHERE key = ANY($1::text[])`,
+      [[JONILSON_COMPLIANCE_KEY, JONILSON_BALANCE_COMPLIANCE_KEY]]
+    );
+    const doneKeys = new Set(doneRes.rows.map((r) => String(r.key)));
+    const v1Done = doneKeys.has(JONILSON_COMPLIANCE_KEY);
+    const v2Done = doneKeys.has(JONILSON_BALANCE_COMPLIANCE_KEY);
+    if (v1Done && v2Done) return;
+
+    await this.withPgTransaction(async (client) => {
+      const checkAgain = await client.query(
+        `SELECT key FROM platform_settings WHERE key = ANY($1::text[])`,
+        [[JONILSON_COMPLIANCE_KEY, JONILSON_BALANCE_COMPLIANCE_KEY]]
+      );
+      const againKeys = new Set(checkAgain.rows.map((r) => String(r.key)));
+      const isV1Done = againKeys.has(JONILSON_COMPLIANCE_KEY);
+      const isV2Done = againKeys.has(JONILSON_BALANCE_COMPLIANCE_KEY);
+      if (isV1Done && isV2Done) return;
+
+      const uRes = await client.query(
+        `SELECT * FROM users WHERE LOWER(name) LIKE '%jonilson%' FOR UPDATE`
+      );
+      if (uRes.rows.length === 0) return;
+
+      for (const row of uRes.rows) {
+        const userId = String(row.id);
+        const userName = String(row.name);
+        const fromCat = (row.category as PlayerCategory) || 'Bronze';
+        const prevEarned = Number(row.total_earned_kz ?? 0);
+        const prevBalance = Number(row.kz_balance ?? 0);
+        const prevWins = Number(row.wins ?? 0);
+        const origEarned =
+          row.original_earned_kz !== null && row.original_earned_kz !== undefined
+            ? Number(row.original_earned_kz)
+            : prevEarned;
+        const origWins =
+          row.original_wins !== null && row.original_wins !== undefined
+            ? Number(row.original_wins)
+            : prevWins;
+
+        if (!isV1Done) {
+          if (fromCat !== 'Diamante') {
+            await client.query(
+              `UPDATE users SET category = 'Diamante', updated_at = NOW() WHERE id = $1`,
+              [userId]
+            );
+            await client.query(
+              `INSERT INTO category_history (id, user_id, user_name, from_category, to_category, changed_by)
+               VALUES ($1, $2, $3, $4, 'Diamante', $5)`,
+              [
+                `cat_init_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                userId,
+                userName,
+                fromCat,
+                adminActor
+              ]
+            );
+          }
+
+          const mRes = await client.query(
+            `SELECT * FROM match_history
+             WHERE EXISTS (
+               SELECT 1 FROM jsonb_array_elements(players) elem
+               WHERE elem->>'userId' = $1
+             )
+             ORDER BY finished_at ASC
+             FOR UPDATE`,
+            [userId]
+          );
+
+          const roomCounts = new Map<string, number>();
+          for (const mr of mRes.rows) {
+            const rid = String(mr.room_id || '');
+            roomCounts.set(rid, (roomCounts.get(rid) || 0) + 1);
+          }
+
+          const invalidatedIds: string[] = [];
+          for (const mr of mRes.rows) {
+            const rid = String(mr.room_id || '');
+            const isJonilsonWin = String(mr.winner_user_id || '') === userId && !Boolean(mr.is_demo);
+            const isRepeatedRoom = (roomCounts.get(rid) || 0) > 1;
+            if (isJonilsonWin && isRepeatedRoom && !Boolean(mr.is_invalid)) {
+              await client.query(
+                `UPDATE match_history
+                 SET is_invalid = true,
+                     invalidation_reason = $2,
+                     invalidated_by = $3,
+                     invalidated_at = NOW()
+                 WHERE id = $1`,
+                [mr.id, complianceReason, adminActor]
+              );
+              invalidatedIds.push(String(mr.id));
+            }
+          }
+
+          const validWinsRes = await client.query(
+            `SELECT id, prize_pool FROM match_history
+             WHERE winner_user_id = $1 AND is_demo = false AND currency = 'KZ' AND is_invalid = false
+             ORDER BY finished_at DESC`,
+            [userId]
+          );
+          let remainingBudget = 2000;
+          for (const vw of validWinsRes.rows) {
+            const prize = Number(vw.prize_pool ?? 0);
+            if (prize <= remainingBudget) {
+              remainingBudget -= prize;
+            } else if (prevEarned > 2000) {
+              await client.query(
+                `UPDATE match_history
+                 SET is_invalid = true,
+                     invalidation_reason = $2,
+                     invalidated_by = $3,
+                     invalidated_at = NOW()
+                 WHERE id = $1`,
+                [vw.id, complianceReason, adminActor]
+              );
+              invalidatedIds.push(String(vw.id));
+            }
+          }
+
+          const validStatsRes = await client.query(
+            `SELECT
+               COUNT(*) FILTER (WHERE winner_user_id = $1)::int AS valid_wins,
+               COUNT(*)::int AS valid_matches
+             FROM match_history
+             WHERE is_invalid = false
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(players) elem
+                 WHERE elem->>'userId' = $1
+               )`,
+            [userId]
+          );
+          const validWins = Number(validStatsRes.rows[0]?.valid_wins ?? 0);
+          const finalWins = invalidatedIds.length > 0 ? validWins : prevWins;
+          const finalMatchesPlayed =
+            invalidatedIds.length > 0
+              ? Math.max(finalWins + Number(row.losses ?? 0), Number(validStatsRes.rows[0]?.valid_matches ?? 0))
+              : Number(row.matches_played ?? 0);
+
+          await client.query(
+            `UPDATE users
+             SET total_earned_kz = 2000,
+                 kz_balance = 2000,
+                 wins = $2,
+                 matches_played = $3,
+                 original_earned_kz = COALESCE(original_earned_kz, $4),
+                 original_wins = COALESCE(original_wins, $5),
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [userId, finalWins, finalMatchesPlayed, origEarned, origWins]
+          );
+
+          await client.query(
+            `INSERT INTO earnings_adjustments (
+              id, user_id, user_name, previous_earned_kz, new_earned_kz, original_earned_kz,
+              previous_balance_kz, new_balance_kz, previous_wins, new_wins, invalidated_match_ids, reason, adjusted_by
+            ) VALUES ($1, $2, $3, $4, 2000, $5, $6, 2000, $7, $8, $9::jsonb, $10, $11)`,
+            [
+              `adj_init_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId,
+              userName,
+              prevEarned,
+              origEarned,
+              prevBalance,
+              prevWins,
+              finalWins,
+              JSON.stringify(invalidatedIds),
+              balanceReason,
+              adminActor
+            ]
+          );
+        } else if (!isV2Done) {
+          await client.query(
+            `UPDATE users
+             SET total_earned_kz = 2000,
+                 kz_balance = 2000,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [userId]
+          );
+
+          await client.query(
+            `INSERT INTO earnings_adjustments (
+              id, user_id, user_name, previous_earned_kz, new_earned_kz, original_earned_kz,
+              previous_balance_kz, new_balance_kz, previous_wins, new_wins, invalidated_match_ids, reason, adjusted_by
+            ) VALUES ($1, $2, $3, $4, 2000, $5, $6, 2000, $7, $7, '[]'::jsonb, $8, $9)`,
+            [
+              `adj_bal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              userId,
+              userName,
+              prevEarned,
+              origEarned,
+              prevBalance,
+              prevWins,
+              balanceReason,
+              adminActor
+            ]
+          );
+        }
+      }
+
+      const appliedAt = JSON.stringify({ appliedAt: new Date().toISOString() });
+      await client.query(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         VALUES ($1, $3::jsonb, NOW()), ($2, $3::jsonb, NOW())
+         ON CONFLICT (key) DO NOTHING`,
+        [JONILSON_COMPLIANCE_KEY, JONILSON_BALANCE_COMPLIANCE_KEY, appliedAt]
+      );
     });
   }
 
@@ -2388,7 +3981,8 @@ class DatabaseRepository {
         u.usdtBalance = Number((u.usdtBalance + amount).toFixed(4));
       }
 
-      const nowStr = formatDatePtAo(new Date());
+      const bonNow = new Date();
+      const nowStr = formatDatePtAo(bonNow);
       const tx: Transaction = {
         id: txId,
         userId: u.id,
@@ -2404,9 +3998,11 @@ class DatabaseRepository {
         reason: cleanReason,
         grantedBy,
         createdAt: nowStr,
+        createdAtIso: bonNow.toISOString(),
         updatedAt: nowStr
       };
       this.memTransactions.unshift(tx);
+      this.saveMemoryArchive();
 
       const notif: AppNotification = {
         id: notifId,
@@ -2806,23 +4402,34 @@ class DatabaseRepository {
 
   async getAdminOverview(): Promise<AdminOverview> {
     if (!this.pool) {
-      const players: AdminPlayerSummary[] = Array.from(this.memUsers.values()).map((u) => ({
-        id: u.id,
-        name: u.name,
-        phone: u.phone,
-        email: u.email,
-        category: u.category,
-        kzBalance: u.kzBalance,
-        usdtBalance: u.usdtBalance,
-        demoKzBalance: u.demoKzBalance ?? 50000,
-        matchesPlayed: u.matchesPlayed,
-        wins: u.wins,
-        losses: u.losses,
-        isSuspended: u.isSuspended,
-        withdrawEnabled: Boolean(u.withdrawEnabled),
-        botDifficulty: u.botDifficulty === 'hard' ? 'hard' : 'medium',
-        createdAt: u.createdAt
-      }));
+      const players: AdminPlayerSummary[] = Array.from(this.memUsers.values()).map((rawU) => {
+        const u = this.sanitizeUser(rawU);
+        return {
+          id: u.id,
+          name: u.name,
+          phone: u.phone,
+          email: u.email,
+          category: u.category,
+          kzBalance: u.kzBalance,
+          usdtBalance: u.usdtBalance,
+          demoKzBalance: u.demoKzBalance ?? 50000,
+          matchesPlayed: u.matchesPlayed,
+          wins: u.wins,
+          losses: u.losses,
+          totalEarnedKz: u.totalEarnedKz,
+          totalEarnedUsdt: u.totalEarnedUsdt,
+          originalEarnedKz: u.originalEarnedKz ?? null,
+          originalWins: u.originalWins ?? null,
+          unlockedThemes: u.unlockedThemes || ['classic'],
+          isSuspended: u.isSuspended,
+          withdrawEnabled: Boolean(u.withdrawEnabled),
+          withdrawAllowedAmount: u.withdrawAllowedAmount ?? null,
+          withdrawAllowedCurrency: u.withdrawAllowedCurrency ?? null,
+          withdrawExpiresAt: u.withdrawExpiresAt ?? null,
+          botDifficulty: u.botDifficulty === 'hard' ? 'hard' : 'medium',
+          createdAt: u.createdAt
+        };
+      });
 
       const totalDepositsKz = this.memTransactions
         .filter((t) => t.type === 'DEPOSIT' && t.currency === 'KZ' && t.status === 'Confirmado')
@@ -2896,6 +4503,13 @@ class DatabaseRepository {
         biggestWins
       };
 
+      const deposits2026 = this.memTransactions.filter((t) => {
+        if (t.type !== 'DEPOSIT' || t.status !== 'Confirmado') return false;
+        if (String(t.reference || '').startsWith('REFUND-')) return false;
+        if (t.createdAtIso) return t.createdAtIso.startsWith('2026');
+        return String(t.createdAt || '').includes('2026');
+      });
+
       return {
         storageMode: 'memory',
         totalUsers: players.length,
@@ -2907,62 +4521,110 @@ class DatabaseRepository {
         jetStats,
         players,
         transactions: this.memTransactions.slice(0, 200),
+        deposits2026,
         supportTickets: this.memTickets.slice(0, 100),
-        matchHistory: this.memMatches.slice(0, 100),
+        matchHistory: this.memMatches,
+        categoryHistory: this.memCategoryHistory,
+        earningsAdjustments: this.memEarningsAdjustments,
+        themeGrantHistory: this.memThemeGrantHistory,
         smsMessages: this.memSmsMessages.slice(-400)
       };
     }
 
-    const [usersRes, txRes, matchRes, tickRes, aggRes, jetAggRes, jetRoundsRes, biggestWinsRes, smsRes] =
-      await Promise.all([
-        this.pool.query(
-          `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance, matches_played, wins, losses, is_suspended, withdraw_enabled, bot_difficulty, created_at
-           FROM users ORDER BY created_at DESC LIMIT 200`
-        ),
-        this.pool.query(`SELECT * FROM transactions ORDER BY created_at DESC LIMIT 200`),
-        this.pool.query(`SELECT * FROM match_history ORDER BY finished_at DESC LIMIT 100`),
-        this.pool.query(`SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 100`),
-        this.pool.query(`
-          SELECT
-            (SELECT COUNT(*)::int FROM users) AS total_users,
-            (SELECT COUNT(*)::int FROM match_history) AS total_matches,
-            COALESCE((SELECT SUM(amount) FROM transactions WHERE type = 'DEPOSIT' AND currency = 'KZ' AND status = 'Confirmado'), 0) AS total_dep_kz,
-            COALESCE((SELECT SUM(amount) FROM transactions WHERE type = 'DEPOSIT' AND currency = 'USDT' AND status = 'Confirmado'), 0) AS total_dep_usdt,
-            COALESCE((SELECT SUM(amount) FROM transactions WHERE type IN ('COMMISSION', 'THEME_UNLOCK') AND currency = 'KZ' AND status IN ('Pago', 'Confirmado')), 0) AS total_comm_kz,
-            COALESCE((SELECT SUM(amount) FROM transactions WHERE type IN ('COMMISSION', 'THEME_UNLOCK') AND currency = 'USDT' AND status IN ('Pago', 'Confirmado')), 0) AS total_comm_usdt
-        `),
-        this.pool.query(`
-          SELECT
-            COUNT(*)::int AS total_real_bets,
-            COALESCE(SUM(amount), 0) AS total_wagered,
-            COALESCE(SUM(CASE WHEN status = 'CASHED_OUT' THEN payout ELSE 0 END), 0) AS total_payout
-          FROM palanca_jet_bets
-          WHERE is_demo = false AND status IN ('CASHED_OUT', 'LOST')
-        `),
-        this.pool.query(`
-          SELECT
-            COUNT(*)::int AS total_rounds,
-            COUNT(*) FILTER (
-              WHERE (created_at AT TIME ZONE 'Africa/Luanda')::date = (NOW() AT TIME ZONE 'Africa/Luanda')::date
-            )::int AS rounds_today
-          FROM palanca_jet_rounds
-          WHERE status = 'CRASHED'
-        `),
-        this.pool.query(`
-          SELECT id, round_number, masked_name, amount, cashout_multiplier, payout, created_at
-          FROM palanca_jet_bets
-          WHERE is_demo = false AND status = 'CASHED_OUT' AND payout > 0
-          ORDER BY payout DESC
-          LIMIT 10
-        `),
-        this.pool.query(
-          `SELECT * FROM (
-             SELECT * FROM admin_sms_messages
-             ORDER BY created_at DESC
-             LIMIT 400
-           ) sub ORDER BY created_at ASC`
-        )
-      ]);
+    const {
+      usersRes,
+      txRes,
+      deposits2026Res,
+      matchRes,
+      tickRes,
+      catHistRes,
+      adjHistRes,
+      themeGrantRes,
+      aggRes,
+      jetAggRes,
+      jetRoundsRes,
+      biggestWinsRes,
+      smsRes
+    } = await this.withPgClient(async (client) => {
+      const usersRes = await client.query(
+        `SELECT id, name, phone, email, category, kz_balance, usdt_balance, demo_kz_balance,
+                matches_played, wins, losses, total_earned_kz, total_earned_usdt,
+                original_earned_kz, original_wins, unlocked_themes,
+                is_suspended, withdraw_enabled, withdraw_allowed_amount, withdraw_allowed_currency,
+                withdraw_expires_at, bot_difficulty, created_at
+         FROM users ORDER BY created_at DESC LIMIT 1000`
+      );
+      const txRes = await client.query(`SELECT * FROM transactions ORDER BY created_at DESC LIMIT 200`);
+      const deposits2026Res = await client.query(
+        `SELECT * FROM transactions
+         WHERE type = 'DEPOSIT'
+           AND status = 'Confirmado'
+           AND reference NOT LIKE 'REFUND-%'
+           AND created_at >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
+           AND created_at < TIMESTAMPTZ '2027-01-01 00:00:00+00'
+         ORDER BY created_at DESC`
+      );
+      const matchRes = await client.query(`SELECT * FROM match_history ORDER BY finished_at DESC`);
+      const tickRes = await client.query(`SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 100`);
+      const catHistRes = await client.query(`SELECT * FROM category_history ORDER BY created_at DESC LIMIT 500`);
+      const adjHistRes = await client.query(`SELECT * FROM earnings_adjustments ORDER BY created_at DESC LIMIT 500`);
+      const themeGrantRes = await client.query(`SELECT * FROM theme_grant_history ORDER BY created_at DESC LIMIT 500`);
+      const aggRes = await client.query(`
+        SELECT
+          (SELECT COUNT(*)::int FROM users) AS total_users,
+          (SELECT COUNT(*)::int FROM match_history) AS total_matches,
+          COALESCE((SELECT SUM(amount) FROM transactions WHERE type = 'DEPOSIT' AND currency = 'KZ' AND status = 'Confirmado'), 0) AS total_dep_kz,
+          COALESCE((SELECT SUM(amount) FROM transactions WHERE type = 'DEPOSIT' AND currency = 'USDT' AND status = 'Confirmado'), 0) AS total_dep_usdt,
+          COALESCE((SELECT SUM(amount) FROM transactions WHERE type IN ('COMMISSION', 'THEME_UNLOCK') AND currency = 'KZ' AND status IN ('Pago', 'Confirmado')), 0) AS total_comm_kz,
+          COALESCE((SELECT SUM(amount) FROM transactions WHERE type IN ('COMMISSION', 'THEME_UNLOCK') AND currency = 'USDT' AND status IN ('Pago', 'Confirmado')), 0) AS total_comm_usdt
+      `);
+      const jetAggRes = await client.query(`
+        SELECT
+          COUNT(*)::int AS total_real_bets,
+          COALESCE(SUM(amount), 0) AS total_wagered,
+          COALESCE(SUM(CASE WHEN status = 'CASHED_OUT' THEN payout ELSE 0 END), 0) AS total_payout
+        FROM palanca_jet_bets
+        WHERE is_demo = false AND status IN ('CASHED_OUT', 'LOST')
+      `);
+      const jetRoundsRes = await client.query(`
+        SELECT
+          COUNT(*)::int AS total_rounds,
+          COUNT(*) FILTER (
+            WHERE (created_at AT TIME ZONE 'Africa/Luanda')::date = (NOW() AT TIME ZONE 'Africa/Luanda')::date
+          )::int AS rounds_today
+        FROM palanca_jet_rounds
+        WHERE status = 'CRASHED'
+      `);
+      const biggestWinsRes = await client.query(`
+        SELECT id, round_number, masked_name, amount, cashout_multiplier, payout, created_at
+        FROM palanca_jet_bets
+        WHERE is_demo = false AND status = 'CASHED_OUT' AND payout > 0
+        ORDER BY payout DESC
+        LIMIT 10
+      `);
+      const smsRes = await client.query(
+        `SELECT * FROM (
+           SELECT * FROM admin_sms_messages
+           ORDER BY created_at DESC
+           LIMIT 400
+         ) sub ORDER BY created_at ASC`
+      );
+      return {
+        usersRes,
+        txRes,
+        deposits2026Res,
+        matchRes,
+        tickRes,
+        catHistRes,
+        adjHistRes,
+        themeGrantRes,
+        aggRes,
+        jetAggRes,
+        jetRoundsRes,
+        biggestWinsRes,
+        smsRes
+      };
+    });
 
     const agg = aggRes.rows[0] || {};
     const jAgg = jetAggRes.rows[0] || {};
@@ -2996,23 +4658,55 @@ class DatabaseRepository {
       biggestWins
     };
 
-    const players: AdminPlayerSummary[] = usersRes.rows.map((r) => ({
-      id: String(r.id),
-      name: String(r.name),
-      phone: String(r.phone),
-      email: String(r.email || ''),
-      category: (r.category as PlayerCategory) || 'Bronze',
-      kzBalance: Number(r.kz_balance ?? 0),
-      usdtBalance: Number(r.usdt_balance ?? 0),
-      demoKzBalance: Number(r.demo_kz_balance ?? 50000),
-      matchesPlayed: Number(r.matches_played ?? 0),
-      wins: Number(r.wins ?? 0),
-      losses: Number(r.losses ?? 0),
-      isSuspended: Boolean(r.is_suspended),
-      withdrawEnabled: Boolean(r.withdraw_enabled ?? false),
-      botDifficulty: r.bot_difficulty === 'hard' ? 'hard' : 'medium',
-      createdAt: formatDatePtAo(r.created_at as string | Date)
-    }));
+    const players: AdminPlayerSummary[] = usersRes.rows.map((r) => {
+      const withdrawExpiresAt = r.withdraw_expires_at
+        ? new Date(r.withdraw_expires_at as string | Date).toISOString()
+        : null;
+      const expiresMs = withdrawExpiresAt ? new Date(withdrawExpiresAt).getTime() : null;
+      const isExpired = expiresMs !== null && Number.isFinite(expiresMs) && Date.now() >= expiresMs;
+      const unlockedThemes: BoardThemeId[] = Array.isArray(r.unlocked_themes)
+        ? (r.unlocked_themes as BoardThemeId[])
+        : ['classic'];
+      if (!unlockedThemes.includes('classic')) unlockedThemes.unshift('classic');
+
+      return {
+        id: String(r.id),
+        name: String(r.name),
+        phone: String(r.phone),
+        email: String(r.email || ''),
+        category: (r.category as PlayerCategory) || 'Bronze',
+        kzBalance: Number(r.kz_balance ?? 0),
+        usdtBalance: Number(r.usdt_balance ?? 0),
+        demoKzBalance: Number(r.demo_kz_balance ?? 50000),
+        matchesPlayed: Number(r.matches_played ?? 0),
+        wins: Number(r.wins ?? 0),
+        losses: Number(r.losses ?? 0),
+        totalEarnedKz: Number(r.total_earned_kz ?? 0),
+        totalEarnedUsdt: Number(r.total_earned_usdt ?? 0),
+        originalEarnedKz:
+          r.original_earned_kz !== null && r.original_earned_kz !== undefined
+            ? Number(r.original_earned_kz)
+            : null,
+        originalWins:
+          r.original_wins !== null && r.original_wins !== undefined
+            ? Number(r.original_wins)
+            : null,
+        unlockedThemes,
+        isSuspended: Boolean(r.is_suspended),
+        withdrawEnabled: Boolean(r.withdraw_enabled ?? false) && !isExpired,
+        withdrawAllowedAmount:
+          !isExpired && r.withdraw_allowed_amount !== null && r.withdraw_allowed_amount !== undefined
+            ? Number(r.withdraw_allowed_amount)
+            : null,
+        withdrawAllowedCurrency:
+          !isExpired && (r.withdraw_allowed_currency === 'USDT' || r.withdraw_allowed_currency === 'KZ')
+            ? (r.withdraw_allowed_currency as Currency)
+            : null,
+        withdrawExpiresAt,
+        botDifficulty: r.bot_difficulty === 'hard' ? 'hard' : 'medium',
+        createdAt: formatDatePtAo(r.created_at as string | Date)
+      };
+    });
 
     return {
       storageMode: 'postgres',
@@ -3025,8 +4719,12 @@ class DatabaseRepository {
       jetStats,
       players,
       transactions: txRes.rows.map((r) => this.mapTransactionRow(r)),
+      deposits2026: deposits2026Res.rows.map((r) => this.mapTransactionRow(r)),
       supportTickets: tickRes.rows.map((r) => this.mapTicketRow(r)),
       matchHistory: matchRes.rows.map((r) => this.mapMatchRow(r)),
+      categoryHistory: catHistRes.rows.map((r) => this.mapCategoryHistoryRow(r)),
+      earningsAdjustments: adjHistRes.rows.map((r) => this.mapEarningsAdjustmentRow(r)),
+      themeGrantHistory: themeGrantRes.rows.map((r) => this.mapThemeGrantRow(r)),
       smsMessages: smsRes.rows.map((r) => this.mapSmsRow(r))
     };
   }
@@ -3771,8 +5469,8 @@ class DatabaseRepository {
         u.matchesPlayed += 1;
         u.wins += 1;
         u.totalEarnedKz = Number((u.totalEarnedKz + payout).toFixed(2));
-        u.category = computeCategory(u.wins);
 
+        const now = new Date();
         this.memTransactions.unshift({
           id: `tx_jwin_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
           userId: u.id,
@@ -3785,8 +5483,10 @@ class DatabaseRepository {
           method: 'MULTICAIXA_EXPRESS',
           reference: `JET-${bet.roundNumber}-${cleanMult.toFixed(2)}x`,
           notes: `Prémio Palanca Jet (${cleanMult.toFixed(2)}x sobre ${bet.amount.toLocaleString('pt-AO')} Kz)`,
-          createdAt: formatDatePtAo(new Date())
+          createdAt: formatDatePtAo(now),
+          createdAtIso: now.toISOString()
         });
+        this.saveMemoryArchive();
       }
 
       return { ok: true, bet: this.toPublicJetBet(bet), user: this.sanitizeUser(u), payout };
@@ -3834,17 +5534,15 @@ class DatabaseRepository {
           [params.userId, payout]
         );
       } else {
-        const nextWins = Number(uRow.wins ?? 0) + 1;
         updUserRes = await client.query(
           `UPDATE users
            SET kz_balance = kz_balance + $2,
                matches_played = matches_played + 1,
                wins = wins + 1,
                total_earned_kz = total_earned_kz + $2,
-               category = $3,
                updated_at = NOW()
            WHERE id = $1 RETURNING *`,
-          [params.userId, payout, computeCategory(nextWins)]
+          [params.userId, payout]
         );
 
         await client.query(
@@ -3899,9 +5597,9 @@ class DatabaseRepository {
             u.matchesPlayed += 1;
             u.losses += 1;
             u.totalLostKz = Number((u.totalLostKz + b.amount).toFixed(2));
-            u.category = computeCategory(u.wins);
             affectedMap.set(u.id, this.sanitizeUser(u));
 
+            const lossNow = new Date();
             this.memTransactions.unshift({
               id: `tx_jlos_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
               userId: u.id,
@@ -3914,7 +5612,8 @@ class DatabaseRepository {
               method: 'MULTICAIXA_EXPRESS',
               reference: `JET-${b.roundNumber}-CRASH`,
               notes: `Voo Palanca Jet terminou em ${params.crashPoint.toFixed(2)}x (Ronda #${b.roundNumber})`,
-              createdAt: nowDisplay
+              createdAt: nowDisplay,
+              createdAtIso: lossNow.toISOString()
             });
           }
         }
@@ -3958,11 +5657,16 @@ class DatabaseRepository {
             userId: uid,
             name: info.name,
             color: info.payout > 0 ? 'yellow' : 'red',
-            isBot: false
+            isBot: false,
+            betAmount: Number(info.staked.toFixed(2)),
+            payout: Number(info.payout.toFixed(2)),
+            netResult: Number((info.payout - info.staked).toFixed(2))
           })),
-          finishedAt: nowDisplay
+          finishedAt: nowDisplay,
+          finishedAtIso: new Date().toISOString()
         });
       }
+      this.saveMemoryArchive();
 
       return { affectedUsers: Array.from(affectedMap.values()), settledBets };
     }
@@ -3992,16 +5696,14 @@ class DatabaseRepository {
           ]);
           const uRow = uRes.rows[0];
           if (uRow) {
-            const wins = Number(uRow.wins ?? 0);
             const updU = await client.query(
               `UPDATE users
                SET matches_played = matches_played + 1,
                    losses = losses + 1,
                    total_lost_kz = total_lost_kz + $2,
-                   category = $3,
                    updated_at = NOW()
                WHERE id = $1 RETURNING *`,
-              [bRow.user_id, Number(bRow.amount ?? 0), computeCategory(wins)]
+              [bRow.user_id, Number(bRow.amount ?? 0)]
             );
             affectedMap.set(String(bRow.user_id), this.mapUserRow(updU.rows[0]));
 
@@ -4070,7 +5772,10 @@ class DatabaseRepository {
                 userId: uid,
                 name: info.name,
                 color: info.payout > 0 ? 'yellow' : 'red',
-                isBot: false
+                isBot: false,
+                betAmount: Number(info.staked.toFixed(2)),
+                payout: Number(info.payout.toFixed(2)),
+                netResult: Number((info.payout - info.staked).toFixed(2))
               }))
             )
           ]
@@ -4166,16 +5871,60 @@ class DatabaseRepository {
     };
   }
 
+  private isTransientPoolLimitError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    return (
+      msg.includes('EMAXCONNSESSION') ||
+      msg.includes('max clients reached') ||
+      code === '53300' ||
+      code === 'XX000'
+    );
+  }
+
+  private async connectWithRetry(): Promise<PoolClient> {
+    if (!this.pool) throw new Error('PostgreSQL pool not initialized');
+    const delays = [120, 280, 550];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        return await this.pool.connect();
+      } catch (err) {
+        lastErr = err;
+        if (attempt < delays.length && this.isTransientPoolLimitError(err)) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async withPgClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.connectWithRetry();
+    try {
+      return await fn(client);
+    } finally {
+      client.release();
+    }
+  }
+
   private async withPgTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!this.pool) throw new Error('PostgreSQL pool not initialized');
-    const client = await this.pool.connect();
+    const client = await this.connectWithRetry();
     try {
       await client.query('BEGIN');
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
       throw err;
     } finally {
       client.release();

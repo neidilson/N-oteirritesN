@@ -29,9 +29,12 @@ import type {
   PalancaJetPublicState,
   BotDifficulty,
   OnlineUserPresence,
-  AdminSmsMessage
+  AdminSmsMessage,
+  RoomPauseState
 } from './src/types/index.ts';
 import {
+  LUDO_MIN_BET_KZ,
+  LUDO_MIN_BET_USDT,
   SAFE_CELLS,
   COLOR_START_CELL,
   canPieceMove,
@@ -60,6 +63,9 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const TURN_SECONDS = 20;
+const MAX_BOT_PAUSES_PER_PLAYER = 3;
+const MAX_BOT_PAUSE_MS = 5 * 60 * 1000;
+const ADMIN_FREE_THEMES = new Set<BoardThemeId>(['kingdoms', 'football', 'future', 'gang', 'egyptian']);
 
 const VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
@@ -111,6 +117,10 @@ function bumpRoomEpoch(roomId: string): number {
   const next = getRoomEpoch(roomId) + 1;
   roomMatchEpoch.set(roomId, next);
   return next;
+}
+
+function isRoomBotMatch(room: Room): boolean {
+  return room.players.some((p) => p.isBot || p.botAutoPlay);
 }
 
 const BOT_PROFILES = [
@@ -222,6 +232,7 @@ function createEmptyRoom(params: {
     commissionPercent,
     isPrivate: params.isPrivate,
     isDemo: params.isDemo,
+    stakesDebited: false,
     boardTheme: params.boardTheme || 'classic',
     botDifficulty: params.botDifficulty || 'medium',
     status: 'WAITING',
@@ -264,7 +275,7 @@ function seedPublicRooms() {
     currency: Currency;
     betAmount: number;
   }> = [
-    { id: 'pub_luanda_2p', code: 'AO-1010', name: 'Duelo Luanda 1 vs 1 (Online)', maxPlayers: 2, currency: 'KZ', betAmount: 0 },
+    { id: 'pub_luanda_2p', code: 'AO-1010', name: 'Duelo Luanda 1 vs 1 (300 Kz)', maxPlayers: 2, currency: 'KZ', betAmount: LUDO_MIN_BET_KZ },
     { id: 'pub_luanda_4p', code: 'AO-2020', name: 'Mesa Clássica Angola (4 Jogadores)', maxPlayers: 4, currency: 'KZ', betAmount: 1000 },
     { id: 'pub_benguela_2p', code: 'AO-3030', name: 'Benguela Amigos 1 vs 1', maxPlayers: 2, currency: 'KZ', betAmount: 5000 },
     { id: 'pub_usdt_2p', code: 'INT-4040', name: 'Arena Internacional USDT (1 vs 1)', maxPlayers: 2, currency: 'USDT', betAmount: 10 }
@@ -282,7 +293,7 @@ function seedPublicRooms() {
         currency: seed.currency,
         betAmount: seed.betAmount,
         isPrivate: false,
-        isDemo: seed.betAmount === 0
+        isDemo: false
       })
     );
   }
@@ -417,36 +428,144 @@ function broadcastRoomTick(roomId: string, turnTimer: number) {
   }
 }
 
+function broadcastMatchConfirmed(room: Room) {
+  const formattedAmt =
+    room.currency === 'USDT'
+      ? `${room.betAmount} USDT`
+      : `${room.betAmount.toLocaleString('pt-AO')} Kz`;
+  const modeTxt = room.isDemo ? 'Modo DEMO' : 'Saldo Real';
+  const message = `Aposta confirmada (${formattedAmt} debitados do ${modeTxt}). A partida na mesa ${room.code} começou automaticamente!`;
+  const payload = JSON.stringify({
+    type: 'match:confirmed',
+    roomId: room.id,
+    roomCode: room.code,
+    betAmount: room.betAmount,
+    currency: room.currency,
+    isDemo: Boolean(room.isDemo),
+    message
+  });
+  for (const [ws, meta] of clientsMap.entries()) {
+    if (
+      ws.readyState === WebSocket.OPEN &&
+      room.players.some((p) => !p.isBot && !p.adminControlled && p.userId === meta.userId)
+    ) {
+      ws.send(payload);
+    }
+  }
+}
+
+async function debitHumanPlayersOnMatchStart(
+  room: Room
+): Promise<{ ok: true; room: Room } | { ok: false; error: string }> {
+  const minRequired = room.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+  if (room.betAmount < minRequired) {
+    return {
+      ok: false,
+      error:
+        room.currency === 'USDT'
+          ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+          : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+    };
+  }
+
+  if (room.stakesDebited) {
+    return { ok: true, room };
+  }
+
+  const humanSlots = room.players.filter((p) => !p.isBot && !p.adminControlled);
+  const debitedIds: string[] = [];
+
+  for (const slot of humanSlots) {
+    const res = await db.debitMatchStake({
+      userId: slot.userId,
+      currency: room.currency,
+      amount: room.betAmount,
+      isDemo: Boolean(room.isDemo),
+      roomId: room.id,
+      roomCode: room.code
+    });
+    if (!res.ok) {
+      for (const prevId of debitedIds) {
+        await db.refundMatchStake({
+          userId: prevId,
+          currency: room.currency,
+          amount: room.betAmount,
+          isDemo: Boolean(room.isDemo),
+          roomId: room.id,
+          roomCode: room.code
+        });
+        await pushUserSync(prevId);
+      }
+      return {
+        ok: false,
+        error: res.error === 'Saldo insuficiente' && humanSlots.length > 1
+          ? `Saldo insuficiente de ${slot.name} para iniciar esta aposta.`
+          : res.error
+      };
+    }
+    debitedIds.push(slot.userId);
+  }
+
+  for (const uid of debitedIds) {
+    await pushUserSync(uid);
+  }
+
+  return {
+    ok: true,
+    room: {
+      ...room,
+      stakesDebited: true
+    }
+  };
+}
+
+const inFlightUserSyncs = new Map<string, Promise<void>>();
+
 async function pushUserSync(userId: string) {
   if (!userId || userId.startsWith('bot_')) return;
-  try {
-    const [user, transactions, matchHistory, notifications, smsMessages] = await Promise.all([
-      db.getUserById(userId),
-      db.getUserTransactions(userId),
-      db.getUserMatchHistory(userId),
-      db.getUserNotifications(userId),
-      db.getPlayerSmsMessages(userId)
-    ]);
-    if (!user) return;
-    const payload = JSON.stringify({
-      type: 'user:sync',
-      user,
-      transactions,
-      matchHistory,
-      notifications,
-      smsMessages
-    });
-    for (const [ws, meta] of clientsMap.entries()) {
-      if (ws.readyState === WebSocket.OPEN && meta.userId === userId) {
-        meta.userName = user.name;
-        meta.userAvatar = user.avatar;
-        meta.userCategory = user.category;
-        ws.send(payload);
-      }
+  let hasOpenSocket = false;
+  for (const [ws, meta] of clientsMap.entries()) {
+    if (ws.readyState === WebSocket.OPEN && meta.userId === userId) {
+      hasOpenSocket = true;
+      break;
     }
-  } catch (err) {
-    console.error('[N – WS] Erro em pushUserSync:', err);
   }
+  if (!hasOpenSocket) return;
+
+  const existing = inFlightUserSyncs.get(userId);
+  if (existing) {
+    return existing;
+  }
+
+  const job = (async () => {
+    try {
+      const bundle = await db.getUserSyncBundle(userId, false);
+      if (!bundle.user) return;
+      const payload = JSON.stringify({
+        type: 'user:sync',
+        user: bundle.user,
+        transactions: bundle.transactions,
+        matchHistory: bundle.matchHistory,
+        notifications: bundle.notifications,
+        smsMessages: bundle.smsMessages
+      });
+      for (const [ws, meta] of clientsMap.entries()) {
+        if (ws.readyState === WebSocket.OPEN && meta.userId === userId) {
+          meta.userName = bundle.user.name;
+          meta.userAvatar = bundle.user.avatar;
+          meta.userCategory = bundle.user.category;
+          ws.send(payload);
+        }
+      }
+    } catch (err) {
+      console.error('[N – WS] Erro em pushUserSync:', err);
+    } finally {
+      inFlightUserSyncs.delete(userId);
+    }
+  })();
+
+  inFlightUserSyncs.set(userId, job);
+  return job;
 }
 
 function sendSocketSms(message: AdminSmsMessage) {
@@ -553,14 +672,18 @@ function broadcastAdminRefresh() {
   }
 }
 
-async function settleFinishedRoomIfNeeded(room: Room) {
+async function settleFinishedRoomIfNeeded(
+  room: Room,
+  matchOutcome: 'normal' | 'forfeit_restart' | 'forfeit_leave' = 'normal'
+) {
   if (room.status !== 'FINISHED' || !room.boardState.winner) return;
   try {
     const matchKey = `${room.id}:${getRoomEpoch(room.id)}`;
     const { affectedUsers, matchEntry } = await db.settleMatchVictory({
       room,
       matchKey,
-      winnerColor: room.boardState.winner
+      winnerColor: room.boardState.winner,
+      matchOutcome
     });
     for (const u of affectedUsers) {
       await pushUserSync(u.id);
@@ -763,6 +886,9 @@ async function joinClientToRoom(
   // Check if already in room (idempotent reconnection)
   const existingIndex = room.players.findIndex((p) => p.userId === meta.userId);
   if (existingIndex !== -1) {
+    if (room.players[existingIndex].resigned && room.status === 'PLAYING') {
+      return { ok: false, error: 'Você já desistiu desta partida em andamento.' };
+    }
     room.players[existingIndex] = {
       ...room.players[existingIndex],
       name: meta.userName,
@@ -784,20 +910,26 @@ async function joinClientToRoom(
     return { ok: false, error: 'Esta partida já terminou.' };
   }
 
-  // Server-authoritative stake deduction BEFORE seating player
-  if (room.betAmount > 0) {
-    const debit = await db.debitMatchStake({
-      userId: meta.userId,
-      currency: room.currency,
-      amount: room.betAmount,
-      isDemo: Boolean(room.isDemo),
-      roomId: room.id,
-      roomCode: room.code
-    });
-    if (!debit.ok) {
-      return { ok: false, error: debit.error };
-    }
-    await pushUserSync(meta.userId);
+  // Server-authoritative Ludo minimum bet + balance check BEFORE seating player
+  const minBet = room.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+  if (room.betAmount < minBet) {
+    return {
+      ok: false,
+      error:
+        room.currency === 'USDT'
+          ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+          : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+    };
+  }
+
+  const eligibility = await db.checkMatchStakeEligibility({
+    userId: meta.userId,
+    currency: room.currency,
+    amount: room.betAmount,
+    isDemo: Boolean(room.isDemo)
+  });
+  if (!eligibility.ok) {
+    return { ok: false, error: eligibility.error };
   }
 
   const usedColors = new Set(room.players.map((p) => p.color));
@@ -819,6 +951,7 @@ async function joinClientToRoom(
     return { ok: false, error: 'Não há lugares disponíveis nesta mesa.' };
   }
 
+  const dbUser = await db.getUserById(meta.userId);
   const newSlot: PlayerSlot = {
     userId: meta.userId,
     name: meta.userName,
@@ -833,6 +966,8 @@ async function joinClientToRoom(
 
   // If public seeded room had hostId === 'system', promote first human player to host
   const updatedHostId = room.hostId === 'system' || room.players.length === 0 ? meta.userId : room.hostId;
+  const effectiveRoomDifficulty: BotDifficulty =
+    room.players.length === 0 && dbUser?.botDifficulty === 'hard' ? 'hard' : room.botDifficulty || 'medium';
 
   const updatedPlayers = [...room.players, newSlot];
   const shouldAutoStart = updatedPlayers.length >= room.maxPlayers;
@@ -847,15 +982,16 @@ async function joinClientToRoom(
     userId: 'system',
     userName: 'N – Sistema',
     text: shouldAutoStart
-      ? `${meta.userName} entrou na sala! Mesa completa — partida iniciada!`
-      : `${meta.userName} entrou na sala (${updatedPlayers.length}/${room.maxPlayers}).`,
+      ? `${meta.userName} entrou na sala! Aposta de ${room.betAmount.toLocaleString('pt-AO')} ${room.currency} debitada — partida iniciada automaticamente!`
+      : `${meta.userName} entrou na sala (${updatedPlayers.length}/${room.maxPlayers}). O valor da aposta será debitado no início da partida.`,
     timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
     isSystem: true
   };
 
-  const updatedRoom: Room = {
+  let updatedRoom: Room = {
     ...room,
     hostId: updatedHostId,
+    botDifficulty: effectiveRoomDifficulty,
     players: updatedPlayers,
     prizePool,
     platformCommission,
@@ -865,14 +1001,25 @@ async function joinClientToRoom(
       currentTurnColor: shouldAutoStart ? updatedPlayers[0].color : room.boardState.currentTurnColor,
       turnTimer: TURN_SECONDS,
       lastAction: shouldAutoStart
-        ? `Partida iniciada! É a vez de ${updatedPlayers[0].name}. Role o dado!`
+        ? `Partida iniciada automaticamente! É a vez de ${updatedPlayers[0].name}. Role o dado!`
         : `${meta.userName} sentou-se na mesa. Aguardando mais jogadores (${updatedPlayers.length}/${room.maxPlayers})...`
     },
     chat: [...room.chat, systemMsg]
   };
 
+  if (shouldAutoStart && !updatedRoom.stakesDebited) {
+    const debited = await debitHumanPlayersOnMatchStart(updatedRoom);
+    if (!debited.ok) {
+      return { ok: false, error: debited.error };
+    }
+    updatedRoom = debited.room;
+  }
+
   meta.roomId = updatedRoom.id;
   roomsMap.set(updatedRoom.id, updatedRoom);
+  if (shouldAutoStart && updatedRoom.stakesDebited) {
+    broadcastMatchConfirmed(updatedRoom);
+  }
   return { ok: true, room: updatedRoom };
 }
 
@@ -970,8 +1117,8 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
     return;
   }
 
-  // Refund stake if leaving BEFORE the match started
-  if (room.status === 'WAITING' && room.betAmount > 0 && !leavingPlayer.isBot) {
+  // Refund stake ONLY if stakes were already debited BEFORE leaving a WAITING room
+  if (room.status === 'WAITING' && room.stakesDebited && room.betAmount > 0 && !leavingPlayer.isBot) {
     await db.refundMatchStake({
       userId: leavingPlayer.userId,
       currency: room.currency,
@@ -983,11 +1130,33 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
     await pushUserSync(leavingPlayer.userId);
   }
 
+  const isActivePlayingForfeit =
+    room.status === 'PLAYING' &&
+    !room.boardState.winner &&
+    !leavingPlayer.isBot &&
+    !leavingPlayer.adminControlled &&
+    !leavingPlayer.resigned;
+
   const remainingPlayers = room.players.filter((p) => p.userId !== meta.userId);
   const remainingHumans = remainingPlayers.filter((p) => !p.isBot);
 
-  // If no human players remain in the room, clear timers and remove/reset the room
+  // If no human players remain in the room, record active forfeit first, then clear timers and remove/reset the room
   if (remainingHumans.length === 0) {
+    if (isActivePlayingForfeit) {
+      const forfeitRes = await db.recordLudoForfeit({
+        room,
+        forfeiterUserId: leavingPlayer.userId,
+        reason: 'forfeit_leave',
+        matchKey: `${room.id}:${getRoomEpoch(room.id)}:forfeit_leave:${leavingPlayer.userId}`
+      });
+      for (const u of forfeitRes.affectedUsers) {
+        await pushUserSync(u.id);
+      }
+      if (forfeitRes.matchEntry) {
+        broadcastAdminRefresh();
+      }
+    }
+
     clearRoomTimers(room.id);
     clearReplacedBotsForRoom(room.id);
     if (room.id.startsWith('pub_')) {
@@ -1012,34 +1181,44 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
 
   // Reassign host to a human player if needed
   const nextHostId = room.hostId === meta.userId ? remainingHumans[0].userId : room.hostId;
+  const clearedPauseState: RoomPauseState | null =
+    room.pauseState && room.pauseState.pausedByUserId === leavingPlayer.userId
+      ? { ...room.pauseState, isPaused: false, pausedByUserId: undefined, pausedByName: undefined, pausedAtMs: undefined, expiresAtMs: undefined }
+      : room.pauseState || null;
+
   let updatedRoom: Room = {
     ...room,
     hostId: nextHostId,
-    players: remainingPlayers,
+    pauseState: clearedPauseState,
+    players: isActivePlayingForfeit
+      ? room.players.map((p) =>
+          p.userId === meta.userId ? { ...p, resigned: true, isConnected: false } : p
+        )
+      : remainingPlayers,
     chat: [
       ...room.chat,
       {
         id: `sys_leave_${Date.now()}`,
         userId: 'system',
         userName: 'N – Sistema',
-        text: `${leavingPlayer.name} saiu da mesa.`,
+        text: isActivePlayingForfeit
+          ? `🏳️ ${leavingPlayer.name} saiu durante a partida e perdeu a aposta por desistência.`
+          : `${leavingPlayer.name} saiu da mesa.`,
         timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
         isSystem: true
       }
     ]
   };
 
-  if (room.status === 'PLAYING' && remainingPlayers.length < 2) {
-    if (room.betAmount > 0 && remainingPlayers[0]) {
-      // Paid match abandonment: remaining player wins automatically and receives the pot
+  if (room.status === 'PLAYING' && !room.boardState.winner) {
+    const activeNonResigned = updatedRoom.players.filter((p) => !p.resigned);
+    if (activeNonResigned.length < 2 && activeNonResigned[0]) {
       clearRoomTimers(prevRoomId);
-      const winnerSlot = remainingPlayers[0];
+      const winnerSlot = activeNonResigned[0];
       updatedRoom = {
         ...updatedRoom,
         status: 'FINISHED',
-        players: room.players.map((p) =>
-          p.userId === meta.userId ? { ...p, resigned: true, isConnected: false } : p
-        ),
+        pauseState: null,
         boardState: {
           ...updatedRoom.boardState,
           winner: winnerSlot.color,
@@ -1047,44 +1226,19 @@ async function removeClientFromCurrentRoom(meta: ClientMeta) {
           isRolling: false,
           eligiblePieces: [],
           surrenderOffer: null,
-          lastAction: `🏳️ ${leavingPlayer.name} abandonou a partida! 🏆 ${winnerSlot.name} venceu!`
+          lastAction: `🏳️ ${leavingPlayer.name} saiu e perdeu a aposta! 🏆 ${winnerSlot.name} venceu!`
         }
       };
       roomsMap.set(prevRoomId, updatedRoom);
-      await settleFinishedRoomIfNeeded(updatedRoom);
+      await settleFinishedRoomIfNeeded(updatedRoom, 'forfeit_leave');
       broadcastRoomState(prevRoomId);
       broadcastRoomsList();
       return;
     }
 
-    updatedRoom = {
-      ...updatedRoom,
-      status: 'WAITING',
-      players: remainingPlayers.map((p) => ({ ...p, pieces: createInitialPieces(p.color) })),
-      boardState: {
-        ...updatedRoom.boardState,
-        currentTurnColor: remainingPlayers[0].color,
-        hasRolled: false,
-        isRolling: false,
-        eligiblePieces: [],
-        winner: null,
-        turnTimer: TURN_SECONDS,
-        lastAction: `${leavingPlayer.name} saiu. Aguardando outro jogador para continuar.`
-      }
-    };
-  } else if (room.status === 'PLAYING' && room.boardState.currentTurnColor === leavingPlayer.color) {
-    updatedRoom = {
-      ...updatedRoom,
-      boardState: {
-        ...updatedRoom.boardState,
-        currentTurnColor: remainingPlayers[0].color,
-        hasRolled: false,
-        isRolling: false,
-        eligiblePieces: [],
-        turnTimer: TURN_SECONDS,
-        lastAction: `${leavingPlayer.name} saiu. Agora é a vez de ${remainingPlayers[0].name}.`
-      }
-    };
+    if (room.boardState.currentTurnColor === leavingPlayer.color && activeNonResigned[0]) {
+      updatedRoom = passTurnToNextPlayer(updatedRoom, `${leavingPlayer.name} desistiu da partida.`);
+    }
   }
 
   roomsMap.set(prevRoomId, updatedRoom);
@@ -1174,42 +1328,62 @@ function evaluateBotMoveScore(
     return score;
   }
 
-  // HARD mode: deep tactical evaluation (captures prioritized by enemy progress, threat avoidance, stalking, safe exits)
+  // HARD mode: deep tactical evaluation (captures prioritized by enemy progress, threat avoidance, safe squares, stalking, efficient base exits)
   const botPlayer = room.players.find((p) => p.color === botColor);
+  const goalCount = botPlayer ? botPlayer.pieces.filter((p) => p.position === 200).length : 0;
   const activeCount = botPlayer
     ? botPlayer.pieces.filter((p) => p.position >= 0 && p.position < 200).length
     : 1;
 
-  if (nextPos === 200) score += 380;
-  if (captures) score += 260 + capturedSteps * 2.5;
+  if (nextPos === 200) {
+    score += goalCount >= 2 ? 950 : 450;
+  }
+
+  if (captures) {
+    let maxOppGoalBonus = 0;
+    for (const other of room.players) {
+      if (other.color === botColor || other.resigned) continue;
+      if (other.pieces.some((op) => op.position === nextPos)) {
+        const oppGoals = other.pieces.filter((op) => op.position === 200).length;
+        maxOppGoalBonus = Math.max(maxOppGoalBonus, oppGoals * 65);
+      }
+    }
+    score += 340 + capturedSteps * 3 + maxOppGoalBonus;
+  }
 
   const curThreats = countThreatsAt(room, botColor, piece.position);
   const nextThreats = countThreatsAt(room, botColor, nextPos);
 
   if (curThreats > 0 && nextThreats === 0) {
-    score += 115 * curThreats;
+    score += 165 * curThreats;
   }
   if (nextThreats > 0 && !captures) {
-    score -= 95 * nextThreats;
+    score -= 130 * nextThreats;
     if (piece.position >= 0 && SAFE_CELLS.has(piece.position)) {
-      score -= 65;
+      score -= 90;
     }
   }
 
-  if (nextPos >= 100 && nextPos <= 104) score += 135;
-  if (SAFE_CELLS.has(nextPos)) score += 75;
+  if (nextPos >= 100 && nextPos <= 104) {
+    score += 165 + (nextPos - 99) * 18;
+  }
+  if (SAFE_CELLS.has(nextPos)) {
+    score += 95;
+  }
   if (piece.position === -1 && nextPos >= 0) {
-    score += activeCount < 2 ? 165 : 120;
+    const startThreats = countThreatsAt(room, botColor, nextPos);
+    score += activeCount < 2 ? 210 : 140;
+    if (startThreats === 0) score += 45;
   }
   if (nextPos >= 0 && nextPos <= 51 && nextThreats === 0) {
     const targets = countTargetsAhead(room, botColor, nextPos);
-    if (targets > 0) score += 45;
+    if (targets > 0) score += 55 * Math.min(2, targets);
   }
   if (nextPos === COLOR_START_CELL[botColor] && captures) {
-    score += 30;
+    score += 40;
   }
-  if (piece.position >= 0) {
-    score += getStepsTravelled(botColor, piece.position) * 1.15;
+  if (piece.position >= 0 && nextPos < 100) {
+    score += getStepsTravelled(botColor, piece.position) * 1.4;
   }
 
   return score;
@@ -1241,28 +1415,13 @@ function chooseBestBotPiece(
   return bestPieceId;
 }
 
-function rollBotDice(room: Room, activeBot: PlayerSlot, difficulty: BotDifficulty): number {
-  const d1 = Math.floor(Math.random() * 6) + 1;
-  if (difficulty !== 'hard') return d1;
+function rollBotDice(_room: Room, _activeBot: PlayerSlot, _difficulty: BotDifficulty): number {
+  // Dice must ALWAYS be 100% random and fair across all difficulties (strategy comes from move selection)
+  return Math.floor(Math.random() * 6) + 1;
+}
 
-  // In HARD mode, ~40% of turns pick the stronger of two fair rolls so the bot stays genuinely challenging
-  if (Math.random() > 0.42) return d1;
-
-  const d2 = Math.floor(Math.random() * 6) + 1;
-  if (d1 === d2) return d1;
-
-  const scoreForRoll = (val: number): number => {
-    const eligible = activeBot.pieces.filter((p) => canPieceMove(p, val));
-    if (eligible.length === 0) return -500;
-    let maxS = -99999;
-    for (const p of eligible) {
-      const s = evaluateBotMoveScore(room, activeBot.color, p, val, 'hard');
-      if (s > maxS) maxS = s;
-    }
-    return maxS + (val === 6 ? 40 : 0);
-  };
-
-  return scoreForRoll(d2) > scoreForRoll(d1) ? d2 : d1;
+function getHardBotThinkDelayMs(): number {
+  return 1200 + Math.floor(Math.random() * 1300); // 1.2s – 2.5s natural variable pause
 }
 
 function scheduleBotTurnIfNeeded(roomId: string) {
@@ -1273,16 +1432,19 @@ function scheduleBotTurnIfNeeded(roomId: string) {
   }
 
   const room = roomsMap.get(roomId);
-  if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer || room.players.length < 2) return;
+  if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer || room.pauseState?.isPaused || room.players.length < 2) return;
 
   const activePlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
   if (!isPlayerBotControlled(activePlayer)) return;
 
-  // If the player already rolled manually before Admin activated auto-bot, execute the move immediately
+  const initialDiff = activePlayer ? getEffectiveBotDifficulty(room, activePlayer) : 'medium';
+
+  // If the player already rolled manually before Admin activated auto-bot, execute move after appropriate pause
   if (room.boardState.hasRolled && room.boardState.eligiblePieces.length > 0 && activePlayer) {
+    const resumeDelayMs = initialDiff === 'hard' ? getHardBotThinkDelayMs() : 150;
     const moveTimer = setTimeout(() => {
       const preMoveRoom = roomsMap.get(roomId);
-      if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer) return;
+      if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer || preMoveRoom.pauseState?.isPaused) return;
       const movingBot = preMoveRoom.players.find((p) => p.color === preMoveRoom.boardState.currentTurnColor);
       if (!isPlayerBotControlled(movingBot) || !movingBot || !preMoveRoom.boardState.hasRolled) return;
 
@@ -1303,15 +1465,16 @@ function scheduleBotTurnIfNeeded(roomId: string) {
       } else {
         scheduleBotTurnIfNeeded(roomId);
       }
-    }, 150);
+    }, resumeDelayMs);
     botTurnTimeouts.set(roomId, moveTimer);
     return;
   }
 
-  // Step 1: Fast snappy Bot dice roll
+  // Step 1: Pre-roll timing (Medium stays fast; Hard uses natural pacing)
+  const preRollDelayMs = initialDiff === 'hard' ? 650 + Math.floor(Math.random() * 400) : 110;
   const rollDelay = setTimeout(() => {
     const curRoom = roomsMap.get(roomId);
-    if (!curRoom || curRoom.status !== 'PLAYING' || curRoom.boardState.winner || curRoom.boardState.surrenderOffer) return;
+    if (!curRoom || curRoom.status !== 'PLAYING' || curRoom.boardState.winner || curRoom.boardState.surrenderOffer || curRoom.pauseState?.isPaused) return;
     const bot = curRoom.players.find((p) => p.color === curRoom.boardState.currentTurnColor);
     if (!isPlayerBotControlled(bot) || !bot || curRoom.boardState.hasRolled || curRoom.boardState.isRolling) return;
 
@@ -1328,10 +1491,11 @@ function scheduleBotTurnIfNeeded(roomId: string) {
     roomsMap.set(roomId, rollingRoom);
     broadcastRoomState(roomId);
 
-    // Step 2: Reveal dice roll quickly
+    // Step 2: Reveal fair dice roll
+    const spinDurationMs = difficulty === 'hard' ? 620 : 150;
     const resolveTimer = setTimeout(() => {
       const latestRoom = roomsMap.get(roomId);
-      if (!latestRoom || latestRoom.status !== 'PLAYING' || latestRoom.boardState.winner || latestRoom.boardState.surrenderOffer) return;
+      if (!latestRoom || latestRoom.status !== 'PLAYING' || latestRoom.boardState.winner || latestRoom.boardState.surrenderOffer || latestRoom.pauseState?.isPaused) return;
       const activeBot = latestRoom.players.find((p) => p.color === latestRoom.boardState.currentTurnColor);
       if (!isPlayerBotControlled(activeBot) || !activeBot) return;
 
@@ -1361,16 +1525,20 @@ function scheduleBotTurnIfNeeded(roomId: string) {
           isRolling: false,
           hasRolled: true,
           eligiblePieces: eligible,
-          lastAction: `🤖 ${activeBot.name} tirou um ${diceVal}!`
+          lastAction:
+            activeDiff === 'hard'
+              ? `🤖 ${activeBot.name} (Difícil) tirou ${diceVal} e está a analisar a melhor jogada...`
+              : `🤖 ${activeBot.name} tirou um ${diceVal}!`
         }
       };
       roomsMap.set(roomId, rolledRoom);
       broadcastRoomState(roomId);
 
-      // Step 3: Bot moves briskly
+      // Step 3: Execute move (Hard bot pauses 1.2s–2.5s naturally; Medium keeps brisk 130ms)
+      const moveDelayMs = activeDiff === 'hard' ? getHardBotThinkDelayMs() : 130;
       const moveTimer = setTimeout(() => {
         const preMoveRoom = roomsMap.get(roomId);
-        if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer) return;
+        if (!preMoveRoom || preMoveRoom.status !== 'PLAYING' || preMoveRoom.boardState.winner || preMoveRoom.boardState.surrenderOffer || preMoveRoom.pauseState?.isPaused) return;
         const movingBot = preMoveRoom.players.find((p) => p.color === preMoveRoom.boardState.currentTurnColor);
         if (!isPlayerBotControlled(movingBot) || !movingBot || !preMoveRoom.boardState.hasRolled) return;
 
@@ -1391,13 +1559,13 @@ function scheduleBotTurnIfNeeded(roomId: string) {
         } else {
           scheduleBotTurnIfNeeded(roomId);
         }
-      }, 130);
+      }, moveDelayMs);
 
       botTurnTimeouts.set(roomId, moveTimer);
-    }, 150);
+    }, spinDurationMs);
 
     botTurnTimeouts.set(roomId, resolveTimer);
-  }, 110);
+  }, preRollDelayMs);
 
   botTurnTimeouts.set(roomId, rollDelay);
 }
@@ -1999,30 +2167,20 @@ async function startServer() {
 
   app.get('/api/me', requireUser, async (req: AuthedRequest, res) => {
     try {
-      const user = await db.getUserById(req.session!.userId);
-      if (!user) {
+      const bundle = await db.getUserSyncBundle(req.session!.userId, true);
+      if (!bundle.user) {
         res.status(404).json({ error: 'Utilizador não encontrado.' });
         return;
       }
-      const [transactions, matchHistory, supportTickets, notifications, smsMessages, paymentSettings, cfg] =
-        await Promise.all([
-          db.getUserTransactions(user.id),
-          db.getUserMatchHistory(user.id),
-          db.getUserSupportTickets(user.id),
-          db.getUserNotifications(user.id),
-          db.getPlayerSmsMessages(user.id),
-          db.getPaymentSettings(),
-          db.getPlatformConfig()
-        ]);
       res.json({
-        user,
-        transactions,
-        matchHistory,
-        supportTickets,
-        notifications,
-        smsMessages,
-        paymentSettings,
-        platformConfig: cfg
+        user: bundle.user,
+        transactions: bundle.transactions,
+        matchHistory: bundle.matchHistory,
+        supportTickets: bundle.supportTickets || [],
+        notifications: bundle.notifications,
+        smsMessages: bundle.smsMessages,
+        paymentSettings: bundle.paymentSettings,
+        platformConfig: bundle.platformConfig
       });
     } catch (err) {
       console.error('[N – API] /api/me error:', err);
@@ -2788,6 +2946,7 @@ async function startServer() {
       const enabled = Boolean(req.body?.enabled);
       const rawAmount = Number(req.body?.amount || 0);
       const currency: Currency = req.body?.currency === 'USDT' ? 'USDT' : 'KZ';
+      const creditBalance = Boolean(req.body?.creditBalance);
       const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
 
       const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
@@ -2798,6 +2957,7 @@ async function startServer() {
         enabled,
         amount: rawAmount > 0 ? rawAmount : undefined,
         currency,
+        creditBalance,
         reason: reason || undefined,
         grantedBy
       });
@@ -2808,23 +2968,25 @@ async function startServer() {
       }
 
       if (enabled) {
-        const hasCredit = Number.isFinite(rawAmount) && rawAmount > 0;
-        const formattedVal = hasCredit
-          ? `${(currency === 'KZ' ? Math.round(rawAmount) : Number(rawAmount.toFixed(4))).toLocaleString('pt-AO')} ${
-              currency === 'KZ' ? 'Kz' : 'USDT'
-            }`
-          : '';
-        const smsText = hasCredit
-          ? `💸 Saque enviado pelo Administrador: +${formattedVal}. Clique em "Sacar Valor" para informar os seus dados bancários.`
-          : `💸 O Administrador liberou o botão de Saque na sua tela. Clique em "Sacar Valor" para preencher os seus dados bancários.`;
+        const fixedAmt = Number(result.user.withdrawAllowedAmount || rawAmount || 0);
+        const fixedCurr = result.user.withdrawAllowedCurrency || currency;
+        const formattedVal =
+          fixedAmt > 0
+            ? `${(fixedCurr === 'KZ' ? Math.round(fixedAmt) : Number(fixedAmt.toFixed(4))).toLocaleString('pt-AO')} ${
+                fixedCurr === 'KZ' ? 'Kz' : 'USDT'
+              }`
+            : '';
+        const smsText = creditBalance && fixedAmt > 0
+          ? `💸 Saque enviado pelo Administrador: ${formattedVal} (válido por 24h no botão "Sacar Valor"). Clique para informar os seus dados bancários.`
+          : `💸 O Administrador liberou o botão de Saque no valor fixo de ${formattedVal || 'disponível'} (válido por 24h). Clique em "Sacar Valor" para confirmar.`;
         const smsRes = await db.createSmsMessage({
           playerId: result.user.id,
           senderRole: 'admin',
           senderName: grantedBy,
           text: reason ? `${smsText} (${reason})` : smsText,
-          kind: hasCredit ? 'prize' : 'sms',
-          prizeAmount: hasCredit ? (currency === 'KZ' ? Math.round(rawAmount) : Number(rawAmount.toFixed(4))) : undefined,
-          prizeCurrency: hasCredit ? currency : undefined
+          kind: creditBalance && fixedAmt > 0 ? 'prize' : 'sms',
+          prizeAmount: creditBalance && fixedAmt > 0 ? (fixedCurr === 'KZ' ? Math.round(fixedAmt) : Number(fixedAmt.toFixed(4))) : undefined,
+          prizeCurrency: creditBalance && fixedAmt > 0 ? fixedCurr : undefined
         });
         if (smsRes.ok) {
           sendSocketSms(smsRes.message);
@@ -2903,6 +3065,188 @@ async function startServer() {
     } catch (err) {
       console.error('[N – API] bot-difficulty user error:', err);
       res.status(500).json({ error: 'Erro ao atualizar dificuldade do bot para o jogador.' });
+    }
+  });
+
+  app.patch('/api/admin/users/:userId/category', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetUserId = String(req.params.userId || '').trim();
+      const rawCat = String(req.body?.category || '').trim() as PlayerCategory;
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const changedBy = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const result = await db.adminSetUserCategory({
+        userId: targetUserId,
+        category: rawCat,
+        changedBy
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      for (const meta of clientsMap.values()) {
+        if (meta.userId === result.user.id) {
+          meta.userCategory = result.user.category;
+        }
+      }
+
+      let touchedRooms = false;
+      for (const [rId, rm] of roomsMap.entries()) {
+        if (!rm.players.some((p) => p.userId === result.user.id)) continue;
+        roomsMap.set(rId, {
+          ...rm,
+          players: rm.players.map((p) =>
+            p.userId === result.user.id ? { ...p, category: result.user.category } : p
+          )
+        });
+        broadcastRoomState(rId);
+        touchedRooms = true;
+      }
+      if (touchedRooms) {
+        broadcastRoomsList();
+      } else {
+        broadcastAdminOnlineUsers();
+      }
+
+      await pushUserSync(result.user.id);
+      const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
+      res.json({ user: result.user, log: result.log, overview });
+    } catch (err) {
+      console.error('[N – API] category user error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar categoria do jogador.' });
+    }
+  });
+
+  app.post('/api/admin/users/:userId/adjust-earnings', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetUserId = String(req.params.userId || '').trim();
+      const newEarnedKz = Number(req.body?.newEarnedKz);
+      const rawNewWins = req.body?.newWins;
+      const newWins =
+        rawNewWins !== undefined && rawNewWins !== null && rawNewWins !== ''
+          ? Number(rawNewWins)
+          : undefined;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      const invalidateMatchIds = Array.isArray(req.body?.invalidateMatchIds)
+        ? req.body.invalidateMatchIds.map((id: unknown) => String(id).trim()).filter(Boolean)
+        : undefined;
+
+      const rawNewBalanceKz = req.body?.newKzBalance;
+      const newKzBalance =
+        rawNewBalanceKz !== undefined && rawNewBalanceKz !== null && rawNewBalanceKz !== ''
+          ? Number(rawNewBalanceKz)
+          : undefined;
+      if (newKzBalance !== undefined && (!Number.isFinite(newKzBalance) || newKzBalance < 0)) {
+        res.status(400).json({ error: 'Informe um saldo real válido em Kz.' });
+        return;
+      }
+
+      if (!targetUserId || !Number.isFinite(newEarnedKz) || newEarnedKz < 0) {
+        res.status(400).json({ error: 'Informe um valor válido de ganhos em Kz.' });
+        return;
+      }
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const adjustedBy = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const result = await db.adminAdjustPlayerEarnings({
+        userId: targetUserId,
+        newEarnedKz,
+        newKzBalance,
+        newWins,
+        reason,
+        adjustedBy,
+        invalidateMatchIds
+      });
+
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      await pushUserSync(result.user.id);
+      const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
+      res.json({ user: result.user, log: result.log, overview });
+    } catch (err) {
+      console.error('[N – API] adjust-earnings error:', err);
+      res.status(500).json({ error: 'Erro ao ajustar ganhos do jogador.' });
+    }
+  });
+
+  app.post('/api/admin/matches/:matchId/invalidate', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const matchId = String(req.params.matchId || '').trim();
+      const isInvalid = Boolean(req.body?.isInvalid);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+      if (!matchId) {
+        res.status(400).json({ error: 'ID da partida inválido.' });
+        return;
+      }
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const adminName = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const result = await db.adminSetMatchInvalidity({
+        matchId,
+        isInvalid,
+        reason,
+        adminName
+      });
+
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      for (const u of result.affectedUsers) {
+        await pushUserSync(u.id);
+      }
+      const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
+      res.json({ match: result.match, overview });
+    } catch (err) {
+      console.error('[N – API] match invalidate error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar validade da partida.' });
+    }
+  });
+
+  app.post('/api/admin/users/:userId/themes', requireAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const targetUserId = String(req.params.userId || '').trim();
+      const themeId = String(req.body?.themeId || '').trim() as BoardThemeId;
+      const unlocked = Boolean(req.body?.unlocked);
+
+      if (!targetUserId || !ADMIN_FREE_THEMES.has(themeId)) {
+        res.status(400).json({ error: 'Jogador ou tabuleiro premium inválido.' });
+        return;
+      }
+
+      const adminUser = req.session?.userId ? await db.getUserById(req.session.userId) : null;
+      const grantedBy = adminUser ? `${adminUser.name} (Admin)` : 'Administrador N';
+
+      const result = await db.adminTogglePlayerTheme({
+        userId: targetUserId,
+        themeId,
+        unlocked,
+        grantedBy
+      });
+
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      await pushUserSync(result.user.id);
+      const overview = await db.getAdminOverview();
+      broadcastAdminRefresh();
+      res.json({ user: result.user, log: result.log, overview });
+    } catch (err) {
+      console.error('[N – API] user themes toggle error:', err);
+      res.status(500).json({ error: 'Erro ao atualizar desbloqueio gratuito do tabuleiro.' });
     }
   });
 
@@ -3192,9 +3536,21 @@ async function startServer() {
         const maxPlayers = ([2, 3, 4].includes(Number(msg.maxPlayers)) ? Number(msg.maxPlayers) : 2) as 2 | 3 | 4;
         const currency = (msg.currency === 'USDT' ? 'USDT' : 'KZ') as Currency;
         const betAmount = Math.max(0, Number(msg.betAmount) || 0);
+        const minAllowed = currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+        if (!Number.isFinite(betAmount) || betAmount < minAllowed) {
+          sendToClient(ws, {
+            type: 'error',
+            message:
+              currency === 'USDT'
+                ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+                : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+          });
+          return;
+        }
+
         const withBots = Boolean(msg.withBots);
         const isPrivate = withBots ? true : Boolean(msg.isPrivate);
-        const isDemo = Boolean(msg.isDemo) || betAmount === 0;
+        const isDemo = Boolean(msg.isDemo);
         const preferredColor = isValidColor(msg.preferredColor) ? msg.preferredColor : undefined;
 
         // Verify unlocked board theme against server DB
@@ -3259,7 +3615,7 @@ async function startServer() {
               ...finalRoom.boardState,
               currentTurnColor: allPlayers[0].color,
               turnTimer: TURN_SECONDS,
-              lastAction: `Partida contra Bot (IA) iniciada! É a sua vez, ${allPlayers[0].name}. Role o dado!`
+              lastAction: `Partida iniciada automaticamente! Aposta de ${finalRoom.betAmount.toLocaleString('pt-AO')} ${finalRoom.currency} confirmada. É a sua vez, ${allPlayers[0].name}!`
             },
             chat: [
               ...finalRoom.chat,
@@ -3267,16 +3623,28 @@ async function startServer() {
                 id: `sys_bot_${Date.now()}`,
                 userId: 'system',
                 userName: 'N – Sistema',
-                text: `Modo Bot (IA) ativado! ${botSlots.map((b) => b.name).join(', ')} entrou na mesa.`,
+                text: `Aposta de ${finalRoom.betAmount.toLocaleString('pt-AO')} ${finalRoom.currency} debitada e partida contra Bot (${userBotDiff === 'hard' ? 'Difícil' : 'Médio'}) iniciada automaticamente!`,
                 timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
                 isSystem: true
               }
             ]
           };
+
+          const debited = await debitHumanPlayersOnMatchStart(finalRoom);
+          if (!debited.ok) {
+            meta.roomId = null;
+            roomsMap.delete(finalRoom.id);
+            sendToClient(ws, { type: 'error', message: debited.error });
+            return;
+          }
+          finalRoom = debited.room;
           roomsMap.set(finalRoom.id, finalRoom);
         }
 
         sendToClient(ws, { type: 'room:joined', room: finalRoom });
+        if (finalRoom.status === 'PLAYING' && finalRoom.stakesDebited) {
+          broadcastMatchConfirmed(finalRoom);
+        }
         broadcastRoomState(finalRoom.id);
         broadcastRoomsList();
         scheduleBotTurnIfNeeded(finalRoom.id);
@@ -3364,7 +3732,7 @@ async function startServer() {
         const updatedPlayers = [...room.players, botSlot];
         const shouldStart = updatedPlayers.length >= room.maxPlayers || (room.maxPlayers === 2 && updatedPlayers.length >= 2);
 
-        const updatedRoom: Room = {
+        let updatedRoom: Room = {
           ...room,
           players: updatedPlayers,
           status: shouldStart ? 'PLAYING' : room.status,
@@ -3389,7 +3757,19 @@ async function startServer() {
           ]
         };
 
+        if (shouldStart && !updatedRoom.stakesDebited) {
+          const debited = await debitHumanPlayersOnMatchStart(updatedRoom);
+          if (!debited.ok) {
+            sendToClient(ws, { type: 'error', message: debited.error });
+            return;
+          }
+          updatedRoom = debited.room;
+        }
+
         roomsMap.set(room.id, updatedRoom);
+        if (shouldStart && updatedRoom.stakesDebited && !room.stakesDebited) {
+          broadcastMatchConfirmed(updatedRoom);
+        }
         broadcastRoomState(room.id);
         broadcastRoomsList();
         scheduleBotTurnIfNeeded(room.id);
@@ -3671,7 +4051,7 @@ async function startServer() {
           room.status === 'WAITING' &&
           (updatedPlayers.length >= room.maxPlayers || (room.maxPlayers === 2 && updatedPlayers.length >= 2));
 
-        const updatedRoom: Room = {
+        let updatedRoom: Room = {
           ...room,
           players: updatedPlayers,
           status: shouldAutoStart ? 'PLAYING' : room.status,
@@ -3695,9 +4075,22 @@ async function startServer() {
           ]
         };
 
+        if (shouldAutoStart && !updatedRoom.stakesDebited) {
+          const debited = await debitHumanPlayersOnMatchStart(updatedRoom);
+          if (!debited.ok) {
+            adminReplacedBotMap.delete(`${room.id}:${botSlot.color}`);
+            sendToClient(ws, { type: 'error', message: debited.error });
+            return;
+          }
+          updatedRoom = debited.room;
+        }
+
         meta.roomId = updatedRoom.id;
         roomsMap.set(updatedRoom.id, updatedRoom);
         sendToClient(ws, { type: 'room:joined', room: updatedRoom });
+        if (shouldAutoStart && updatedRoom.stakesDebited && !room.stakesDebited) {
+          broadcastMatchConfirmed(updatedRoom);
+        }
         broadcastRoomState(updatedRoom.id);
         broadcastRoomsList();
         broadcastAdminOnlineUsers();
@@ -3806,7 +4199,7 @@ async function startServer() {
         const wPct = room.winnerPercent ?? platformConfig.winnerPercent;
         const prizePool = Math.round(pot * (wPct / 100));
         const platformCommission = Math.max(0, pot - prizePool);
-        const updated: Room = {
+        let updated: Room = {
           ...room,
           prizePool,
           platformCommission,
@@ -3822,10 +4215,126 @@ async function startServer() {
             lastAction: `Partida iniciada pelo anfitrião! É a vez de ${room.players[0].name}. Role o dado!`
           }
         };
+        if (!updated.stakesDebited) {
+          const debited = await debitHumanPlayersOnMatchStart(updated);
+          if (!debited.ok) {
+            sendToClient(ws, { type: 'error', message: debited.error });
+            return;
+          }
+          updated = debited.room;
+        }
         roomsMap.set(room.id, updated);
+        if (updated.stakesDebited && !room.stakesDebited) {
+          broadcastMatchConfirmed(updated);
+        }
         broadcastRoomState(room.id);
         broadcastRoomsList();
         scheduleBotTurnIfNeeded(room.id);
+        return;
+      }
+
+      if (type === 'room:pause') {
+        const roomId = String(msg.roomId || meta.roomId || '');
+        const room = roomsMap.get(roomId);
+        if (!room || room.status !== 'PLAYING' || room.boardState.winner) return;
+
+        const requester = room.players.find((p) => p.userId === meta.userId && !p.isBot && !p.resigned);
+        if (!requester && !meta.isAdmin) return;
+
+        if (room.pauseState?.isPaused) {
+          sendToClient(ws, { type: 'error', message: 'A partida já está em pausa.' });
+          return;
+        }
+
+        const isBotGame = isRoomBotMatch(room);
+        const existingCounts = { ...(room.pauseState?.pauseCounts || {}) };
+        const userCount = existingCounts[meta.userId] || 0;
+
+        if (isBotGame && !meta.isAdmin && userCount >= MAX_BOT_PAUSES_PER_PLAYER) {
+          sendToClient(ws, {
+            type: 'error',
+            message: `Limite de ${MAX_BOT_PAUSES_PER_PLAYER} pausas por partida atingido contra o bot.`
+          });
+          return;
+        }
+
+        const nowMs = Date.now();
+        existingCounts[meta.userId] = userCount + 1;
+        clearRoomTimers(roomId);
+
+        const nextPauseState: RoomPauseState = {
+          isPaused: true,
+          pausedByUserId: meta.userId,
+          pausedByName: meta.userName,
+          pausedAtMs: nowMs,
+          expiresAtMs: isBotGame ? nowMs + MAX_BOT_PAUSE_MS : undefined,
+          pauseCounts: existingCounts
+        };
+
+        const pauseMsg: ChatMessage = {
+          id: `sys_pause_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: 'system',
+          userName: 'N – Sistema',
+          text: isBotGame
+            ? `⏸️ ${meta.userName} pausou a partida (${existingCounts[meta.userId]}/${MAX_BOT_PAUSES_PER_PLAYER}). Retoma automaticamente em até 5 minutos.`
+            : `⏸️ ${meta.userName} pausou a partida para todos os jogadores.`,
+          timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+          isSystem: true
+        };
+
+        const pausedRoom: Room = {
+          ...room,
+          pauseState: nextPauseState,
+          boardState: {
+            ...room.boardState,
+            isRolling: false,
+            lastAction: `⏸️ Jogo em pausa por ${meta.userName}.`
+          },
+          chat: [...room.chat.slice(-80), pauseMsg]
+        };
+
+        roomsMap.set(roomId, pausedRoom);
+        broadcastRoomState(roomId);
+        return;
+      }
+
+      if (type === 'room:resume') {
+        const roomId = String(msg.roomId || meta.roomId || '');
+        const room = roomsMap.get(roomId);
+        if (!room || room.status !== 'PLAYING' || room.boardState.winner) return;
+        if (!room.players.some((p) => p.userId === meta.userId && !p.isBot) && !meta.isAdmin) return;
+        if (!room.pauseState?.isPaused) return;
+
+        const nowMs = Date.now();
+        const resumeMsg: ChatMessage = {
+          id: `sys_resume_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: 'system',
+          userName: 'N – Sistema',
+          text: `▶️ ${meta.userName} retomou a partida!`,
+          timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+          isSystem: true
+        };
+
+        const resumedRoom: Room = {
+          ...room,
+          pauseState: {
+            ...room.pauseState,
+            isPaused: false,
+            pausedByUserId: undefined,
+            pausedByName: undefined,
+            pausedAtMs: undefined,
+            expiresAtMs: undefined
+          },
+          boardState: {
+            ...room.boardState,
+            lastAction: `▶️ Partida retomada por ${meta.userName}!`
+          },
+          chat: [...room.chat.slice(-80), resumeMsg]
+        };
+
+        roomsMap.set(roomId, resumedRoom);
+        broadcastRoomState(roomId);
+        scheduleBotTurnIfNeeded(roomId);
         return;
       }
 
@@ -3834,6 +4343,10 @@ async function startServer() {
         const instant = Boolean(msg.instant);
         const room = roomsMap.get(roomId);
         if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer) return;
+        if (room.pauseState?.isPaused) {
+          sendToClient(ws, { type: 'error', message: 'Jogo em pausa. Clique em Continuar para rolar o dado.' });
+          return;
+        }
 
         const currentPlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
         if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned || currentPlayer.botAutoPlay) return;
@@ -3845,7 +4358,7 @@ async function startServer() {
         const resolveDiceRoll = () => {
           rollingTimeouts.delete(roomId);
           const latestRoom = roomsMap.get(roomId);
-          if (!latestRoom || latestRoom.status !== 'PLAYING') return;
+          if (!latestRoom || latestRoom.status !== 'PLAYING' || latestRoom.pauseState?.isPaused) return;
           const activePlayer = latestRoom.players.find((p) => p.color === latestRoom.boardState.currentTurnColor);
           if (!activePlayer) return;
 
@@ -3905,6 +4418,10 @@ async function startServer() {
         const pieceIndex = Number(msg.pieceIndex);
         const room = roomsMap.get(roomId);
         if (!room || room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer) return;
+        if (room.pauseState?.isPaused) {
+          sendToClient(ws, { type: 'error', message: 'Jogo em pausa. Clique em Continuar para jogar.' });
+          return;
+        }
 
         const currentPlayer = room.players.find((p) => p.color === room.boardState.currentTurnColor);
         if (!currentPlayer || currentPlayer.userId !== meta.userId || currentPlayer.resigned || currentPlayer.botAutoPlay) return;
@@ -4025,45 +4542,52 @@ async function startServer() {
         if (!room) return;
         if (!room.players.some((p) => p.userId === meta.userId) && !meta.isAdmin) return;
 
-        // If restarting a finished paid match, deduct stakes again server-side
-        if (room.status === 'FINISHED' && room.betAmount > 0) {
-          const debitedIds: string[] = [];
-          for (const slot of room.players) {
-            if (slot.isBot || slot.adminControlled) continue;
-            const d = await db.debitMatchStake({
-              userId: slot.userId,
-              currency: room.currency,
-              amount: room.betAmount,
-              isDemo: Boolean(room.isDemo),
-              roomId: room.id,
-              roomCode: room.code
-            });
-            if (!d.ok) {
-              for (const prevId of debitedIds) {
-                await db.refundMatchStake({
-                  userId: prevId,
-                  currency: room.currency,
-                  amount: room.betAmount,
-                  isDemo: Boolean(room.isDemo),
-                  roomId: room.id,
-                  roomCode: room.code
-                });
-                await pushUserSync(prevId);
-              }
-              sendToClient(ws, {
-                type: 'error',
-                message: `Saldo insuficiente de ${slot.name} para reiniciar esta aposta.`
-              });
-              return;
-            }
-            debitedIds.push(slot.userId);
-          }
-          for (const uid of debitedIds) {
-            await pushUserSync(uid);
-          }
+        const minBet = room.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+        if (room.betAmount < minBet) {
+          sendToClient(ws, {
+            type: 'error',
+            message:
+              room.currency === 'USDT'
+                ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+                : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+          });
+          return;
+        }
+
+        const isActiveMatch = room.status === 'PLAYING' && !room.boardState.winner;
+        if (isActiveMatch && !msg.confirmForfeit) {
+          const stakeText =
+            room.currency === 'USDT'
+              ? `${room.betAmount} USDT`
+              : `${room.betAmount.toLocaleString('pt-AO')} Kz`;
+          sendToClient(ws, {
+            type: 'error',
+            message: `Se recomeçar, perde a aposta de ${stakeText}. Confirme para continuar.`
+          });
+          return;
         }
 
         clearRoomTimers(roomId);
+
+        if (isActiveMatch) {
+          const forfeiterId =
+            room.players.find((p) => p.userId === meta.userId && !p.isBot)?.userId ||
+            room.players.find((p) => !p.isBot && !p.adminControlled)?.userId ||
+            meta.userId;
+          const forfeitRes = await db.recordLudoForfeit({
+            room,
+            forfeiterUserId: forfeiterId,
+            reason: 'forfeit_restart',
+            matchKey: `${room.id}:${getRoomEpoch(room.id)}:forfeit_restart`
+          });
+          for (const u of forfeitRes.affectedUsers) {
+            await pushUserSync(u.id);
+          }
+          if (forfeitRes.matchEntry) {
+            broadcastAdminRefresh();
+          }
+        }
+
         bumpRoomEpoch(roomId);
 
         const resetPlayers = room.players.map((p) => ({
@@ -4074,8 +4598,10 @@ async function startServer() {
         }));
 
         const canPlay = resetPlayers.length >= 2;
-        const restartedRoom: Room = {
+        let restartedRoom: Room = {
           ...room,
+          pauseState: null,
+          stakesDebited: false,
           status: canPlay ? 'PLAYING' : 'WAITING',
           players: resetPlayers,
           boardState: {
@@ -4096,7 +4622,35 @@ async function startServer() {
           }
         };
 
+        // Always debit fresh stakes server-side before starting a new match (FINISHED or forfeited PLAYING)
+        if (canPlay && (room.status === 'FINISHED' || isActiveMatch || !room.stakesDebited)) {
+          const debited = await debitHumanPlayersOnMatchStart(restartedRoom);
+          if (!debited.ok) {
+            restartedRoom = {
+              ...restartedRoom,
+              status: 'WAITING',
+              stakesDebited: false,
+              boardState: {
+                ...restartedRoom.boardState,
+                lastAction: `Partida anterior encerrada. ${debited.error}`
+              }
+            };
+            roomsMap.set(roomId, restartedRoom);
+            broadcastRoomState(roomId);
+            broadcastRoomsList();
+            sendToClient(ws, {
+              type: 'error',
+              message: debited.error
+            });
+            return;
+          }
+          restartedRoom = debited.room;
+        }
+
         roomsMap.set(roomId, restartedRoom);
+        if (canPlay && restartedRoom.stakesDebited) {
+          broadcastMatchConfirmed(restartedRoom);
+        }
         broadcastRoomState(roomId);
         broadcastRoomsList();
         scheduleBotTurnIfNeeded(roomId);
@@ -4157,10 +4711,44 @@ async function startServer() {
     });
   });
 
-  // Authoritative 1-second Turn Timer across all active PLAYING rooms
+  // Authoritative 1-second Turn Timer + 5-min Bot Pause auto-resume across all active PLAYING rooms
   setInterval(() => {
+    const nowMs = Date.now();
     for (const [roomId, room] of roomsMap.entries()) {
       if (room.status !== 'PLAYING' || room.boardState.winner || room.boardState.surrenderOffer || room.players.length < 2) continue;
+
+      if (room.pauseState?.isPaused) {
+        if (room.pauseState.expiresAtMs && nowMs >= room.pauseState.expiresAtMs) {
+          const autoMsg: ChatMessage = {
+            id: `sys_autoresume_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+            userId: 'system',
+            userName: 'N – Sistema',
+            text: '⏱️ Tempo limite da pausa (5 min) expirado. A partida foi retomada automaticamente!',
+            timestamp: new Date().toLocaleTimeString('pt-AO', { hour: '2-digit', minute: '2-digit' }),
+            isSystem: true
+          };
+          const resumedRoom: Room = {
+            ...room,
+            pauseState: {
+              ...room.pauseState,
+              isPaused: false,
+              pausedByUserId: undefined,
+              pausedByName: undefined,
+              pausedAtMs: undefined,
+              expiresAtMs: undefined
+            },
+            boardState: {
+              ...room.boardState,
+              lastAction: '▶️ Pausa expirada (5 min). Partida retomada automaticamente!'
+            },
+            chat: [...room.chat.slice(-80), autoMsg]
+          };
+          roomsMap.set(roomId, resumedRoom);
+          broadcastRoomState(roomId);
+          scheduleBotTurnIfNeeded(roomId);
+        }
+        continue;
+      }
 
       const currentTimer = room.boardState.turnTimer;
       if (currentTimer <= 1) {

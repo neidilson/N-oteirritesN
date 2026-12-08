@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useGame } from '../context/GameContext';
 import { Currency, PlayerColor, BoardThemeId } from '../types';
-import { COLOR_HEX, COLOR_NAMES } from '../utils/ludoRules';
+import { COLOR_HEX, COLOR_NAMES, LUDO_MIN_BET_KZ, LUDO_MIN_BET_USDT } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { BoardThemesModal } from './BoardThemesModal';
 import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
@@ -43,15 +43,16 @@ export const RoomsView: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showThemesModal, setShowThemesModal] = useState(false);
 
-  // Create room modal state
+  // Create room modal state (minimum wager enforced: 300 Kz / 1 USDT)
   const [newRoomName, setNewRoomName] = useState('Mesa com Amigos');
   const [newRoomMaxPlayers, setNewRoomMaxPlayers] = useState<2 | 3 | 4>(2);
   const [newRoomCurrency, setNewRoomCurrency] = useState<Currency>('KZ');
-  const [newRoomBet, setNewRoomBet] = useState<number>(0);
+  const [newRoomBet, setNewRoomBet] = useState<number>(LUDO_MIN_BET_KZ);
   const [newRoomIsPrivate, setNewRoomIsPrivate] = useState(true);
   const [newRoomWithBots, setNewRoomWithBots] = useState(false);
   const [newRoomPreferredColor, setNewRoomPreferredColor] = useState<PlayerColor>('red');
   const [newRoomTheme, setNewRoomTheme] = useState<BoardThemeId>(currentUser.selectedTheme || 'classic');
+  const [createModalError, setCreateModalError] = useState<string | null>(null);
 
   const unlockedThemes = currentUser.unlockedThemes || ['classic'];
 
@@ -71,12 +72,36 @@ export const RoomsView: React.FC = () => {
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (newRoomBet < 0) return;
     clearRoomError();
+    setCreateModalError(null);
+
+    const minAllowed = newRoomCurrency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
+    if (!Number.isFinite(newRoomBet) || newRoomBet < minAllowed) {
+      setCreateModalError(
+        newRoomCurrency === 'USDT'
+          ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+          : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+      );
+      return;
+    }
+
+    const availableBalance =
+      walletMode === 'DEMO'
+        ? newRoomCurrency === 'KZ'
+          ? currentUser.demoKzBalance ?? 0
+          : currentUser.demoUsdtBalance ?? 0
+        : newRoomCurrency === 'KZ'
+        ? currentUser.kzBalance
+        : currentUser.usdtBalance;
+
+    if (availableBalance < newRoomBet) {
+      setCreateModalError('Saldo insuficiente');
+      return;
+    }
 
     const safeTheme = unlockedThemes.includes(newRoomTheme) ? newRoomTheme : 'classic';
 
-    createRoom({
+    const result = createRoom({
       name: newRoomName.trim() || (newRoomWithBots ? 'Duelo contra Bot (IA)' : 'Mesa com Amigos'),
       maxPlayers: newRoomMaxPlayers,
       currency: newRoomCurrency,
@@ -87,7 +112,9 @@ export const RoomsView: React.FC = () => {
       boardTheme: safeTheme
     });
 
-    setShowCreateModal(false);
+    if (result) {
+      setShowCreateModal(false);
+    }
   };
 
   const handleJoinByCode = (e: React.FormEvent) => {
@@ -97,9 +124,11 @@ export const RoomsView: React.FC = () => {
 
   const openCreateFriendModal = () => {
     clearRoomError();
+    setCreateModalError(null);
     setNewRoomName('Duelo de Amigos');
     setNewRoomMaxPlayers(2);
-    setNewRoomBet(walletMode === 'DEMO' ? 1000 : 0);
+    setNewRoomCurrency('KZ');
+    setNewRoomBet(walletMode === 'DEMO' ? 1000 : LUDO_MIN_BET_KZ);
     setNewRoomIsPrivate(true);
     setNewRoomWithBots(false);
     setNewRoomTheme(currentUser.selectedTheme && unlockedThemes.includes(currentUser.selectedTheme) ? currentUser.selectedTheme : 'classic');
@@ -110,10 +139,10 @@ export const RoomsView: React.FC = () => {
     clearRoomError();
     const safeTheme = currentUser.selectedTheme && unlockedThemes.includes(currentUser.selectedTheme) ? currentUser.selectedTheme : 'classic';
     createRoom({
-      name: 'Treino vs Bot (IA)',
+      name: 'Duelo vs Bot (IA)',
       maxPlayers: 2,
       currency: 'KZ',
-      betAmount: 0,
+      betAmount: LUDO_MIN_BET_KZ,
       isPrivate: true,
       withBots: true,
       preferredColor: newRoomPreferredColor,
@@ -143,7 +172,7 @@ export const RoomsView: React.FC = () => {
             </span>
           </div>
           <p className="text-xs sm:text-sm text-neutral-400 mt-1">
-            Convide o seu amigo por código, entre numa mesa online ou escolha jogar contra o Bot (IA).
+            Convide o seu amigo por código, entre numa mesa online ou jogue contra o Bot (IA). Aposta mínima: {LUDO_MIN_BET_KZ} Kz.
           </p>
         </div>
 
@@ -162,7 +191,7 @@ export const RoomsView: React.FC = () => {
             className="px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg transition-all"
           >
             <Bot className="w-4 h-4" />
-            JOGAR VS BOT (IA)
+            JOGAR VS BOT ({LUDO_MIN_BET_KZ} Kz)
           </button>
 
           <button
@@ -176,8 +205,10 @@ export const RoomsView: React.FC = () => {
           <button
             onClick={() => {
               clearRoomError();
+              setCreateModalError(null);
               setNewRoomIsPrivate(false);
               setNewRoomWithBots(false);
+              setNewRoomBet(newRoomCurrency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ);
               setShowCreateModal(true);
             }}
             className="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-yellow-500 text-white font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-red-950 hover:brightness-110 active:scale-95 transition-all"
@@ -383,29 +414,23 @@ export const RoomsView: React.FC = () => {
                     <div className="flex justify-between">
                       <span className="text-neutral-400">Entrada:</span>
                       <span className="font-bold text-white">
-                        {room.betAmount === 0
-                          ? 'Grátis (Amigável)'
-                          : `${room.betAmount.toLocaleString('pt-AO')} ${room.currency}`}
+                        {room.betAmount.toLocaleString('pt-AO')} {room.currency}
                       </span>
                     </div>
-                    {room.betAmount > 0 && (
-                      <>
-                        <div className="flex justify-between">
-                          <span className="text-yellow-400 font-semibold">
-                            Prémio Campeão ({room.winnerPercent ?? platformConfig.winnerPercent}%):
-                          </span>
-                          <span className="font-bold text-emerald-400">
-                            {room.prizePool.toLocaleString('pt-AO')} {room.currency}
-                          </span>
-                        </div>
-                        <div className="flex justify-between text-[11px] text-neutral-500">
-                          <span>Taxa da Plataforma ({room.commissionPercent ?? platformConfig.commissionPercent}%):</span>
-                          <span>
-                            {room.platformCommission.toLocaleString('pt-AO')} {room.currency}
-                          </span>
-                        </div>
-                      </>
-                    )}
+                    <div className="flex justify-between">
+                      <span className="text-yellow-400 font-semibold">
+                        Prémio Campeão ({room.winnerPercent ?? platformConfig.winnerPercent}%):
+                      </span>
+                      <span className="font-bold text-emerald-400">
+                        {room.prizePool.toLocaleString('pt-AO')} {room.currency}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-[11px] text-neutral-500">
+                      <span>Taxa da Plataforma ({room.commissionPercent ?? platformConfig.commissionPercent}%):</span>
+                      <span>
+                        {room.platformCommission.toLocaleString('pt-AO')} {room.currency}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -599,7 +624,8 @@ export const RoomsView: React.FC = () => {
                     onChange={(e) => {
                       const c = e.target.value as Currency;
                       setNewRoomCurrency(c);
-                      setNewRoomBet(c === 'KZ' ? 0 : 0);
+                      setCreateModalError(null);
+                      setNewRoomBet(c === 'KZ' ? LUDO_MIN_BET_KZ : LUDO_MIN_BET_USDT);
                     }}
                     className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
                   >
@@ -624,42 +650,81 @@ export const RoomsView: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs font-bold text-neutral-300 block mb-1">
-                  Valor da Entrada ({newRoomCurrency}) — coloque 0 para Amigável Grátis:
+              <div className="space-y-2">
+                <label className="text-xs font-bold text-neutral-300 block">
+                  Valor da Aposta ({newRoomCurrency}) — Mínimo obrigatório:{' '}
+                  <span className="text-yellow-400">
+                    {newRoomCurrency === 'KZ' ? `${LUDO_MIN_BET_KZ} Kz` : `${LUDO_MIN_BET_USDT} USDT`}
+                  </span>
                 </label>
                 <input
                   type="number"
-                  min={0}
+                  min={newRoomCurrency === 'KZ' ? LUDO_MIN_BET_KZ : LUDO_MIN_BET_USDT}
                   max={newRoomCurrency === 'KZ' ? 5000000 : 200000}
+                  step={newRoomCurrency === 'KZ' ? 50 : 1}
                   value={newRoomBet}
-                  onChange={(e) => setNewRoomBet(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => {
+                    setCreateModalError(null);
+                    setNewRoomBet(Math.max(0, Number(e.target.value)));
+                  }}
                   className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-yellow-500"
                 />
+                <div className="flex flex-wrap gap-1.5">
+                  {(newRoomCurrency === 'KZ' ? [300, 500, 1000, 2500, 5000, 10000] : [1, 5, 10, 25, 50]).map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => {
+                        setCreateModalError(null);
+                        setNewRoomBet(chip);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                        newRoomBet === chip
+                          ? 'bg-yellow-500 text-black border-yellow-400'
+                          : 'bg-neutral-950 border-neutral-800 text-neutral-300 hover:border-yellow-500/50'
+                      }`}
+                    >
+                      {chip.toLocaleString('pt-AO')} {newRoomCurrency}
+                    </button>
+                  ))}
+                </div>
+                {newRoomBet < (newRoomCurrency === 'KZ' ? LUDO_MIN_BET_KZ : LUDO_MIN_BET_USDT) && (
+                  <p className="text-[11px] font-bold text-red-400">
+                    Valor mínimo de aposta: {newRoomCurrency === 'KZ' ? `${LUDO_MIN_BET_KZ} Kz` : `${LUDO_MIN_BET_USDT} USDT`}
+                  </p>
+                )}
               </div>
 
-              {newRoomBet > 0 && (
-                <div className="p-3.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-neutral-400">Total Arrecadado na Mesa:</span>
-                    <span className="font-bold text-white">
-                      {totalPot.toLocaleString('pt-AO')} {newRoomCurrency}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-yellow-400">
-                    <span>Prémio do Campeão ({platformConfig.winnerPercent}%):</span>
-                    <span className="font-bold text-emerald-400">
-                      {prizePool.toLocaleString('pt-AO')} {newRoomCurrency}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-neutral-500 text-[11px]">
-                    <span>Comissão N ({platformConfig.commissionPercent}%):</span>
-                    <span>
-                      {platformFee.toLocaleString('pt-AO')} {newRoomCurrency}
-                    </span>
-                  </div>
+              {createModalError && (
+                <div className="p-2.5 rounded-xl bg-red-950/80 border border-red-500 text-red-200 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{createModalError}</span>
                 </div>
               )}
+
+              <div className="p-3.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-neutral-400">Total Arrecadado na Mesa:</span>
+                  <span className="font-bold text-white">
+                    {totalPot.toLocaleString('pt-AO')} {newRoomCurrency}
+                  </span>
+                </div>
+                <div className="flex justify-between text-yellow-400">
+                  <span>Prémio do Campeão ({platformConfig.winnerPercent}%):</span>
+                  <span className="font-bold text-emerald-400">
+                    {prizePool.toLocaleString('pt-AO')} {newRoomCurrency}
+                  </span>
+                </div>
+                <div className="flex justify-between text-neutral-500 text-[11px]">
+                  <span>Comissão N ({platformConfig.commissionPercent}%):</span>
+                  <span>
+                    {platformFee.toLocaleString('pt-AO')} {newRoomCurrency}
+                  </span>
+                </div>
+                <p className="text-[10px] text-emerald-400/90 pt-1 border-t border-neutral-800/80">
+                  Início automático ao confirmar a aposta (ou assim que os jogadores preencherem a mesa), com débito automático no início da partida.
+                </p>
+              </div>
 
               {!newRoomWithBots && (
                 <div className="flex items-center gap-2">
@@ -681,8 +746,8 @@ export const RoomsView: React.FC = () => {
                 className="w-full py-3 rounded-xl bg-gradient-to-r from-red-600 to-yellow-500 text-white font-black text-xs uppercase tracking-wider hover:brightness-110 shadow-lg shadow-red-950"
               >
                 {newRoomWithBots
-                  ? 'INICIAR PARTIDA CONTRA BOT (IA)'
-                  : 'CRIAR SALA E GERAR CÓDIGO DE CONVITE'}
+                  ? 'CONFIRMAR APOSTA E INICIAR PARTIDA'
+                  : 'CONFIRMAR APOSTA E CRIAR SALA'}
               </button>
             </form>
           </div>

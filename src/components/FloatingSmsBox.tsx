@@ -368,12 +368,11 @@ export const FloatingSmsBox: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      const prefillCurrency = previewSms.prizeCurrency;
-                      const prefillAmount = previewSms.prizeAmount;
                       setPreviewSms(null);
                       openWithdrawModal({
-                        currency: prefillCurrency,
-                        amount: prefillAmount
+                        currency: currentUser.withdrawAllowedCurrency || previewSms.prizeCurrency || 'KZ',
+                        amount: Number(currentUser.withdrawAllowedAmount || previewSms.prizeAmount || 0),
+                        fixedFromAdmin: true
                       });
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-emerald-500 text-black text-[10px] font-black uppercase tracking-wider hover:brightness-110 flex items-center gap-1 shrink-0"
@@ -390,9 +389,15 @@ export const FloatingSmsBox: React.FC = () => {
             {canQuickWithdraw && (
               <button
                 type="button"
-                onClick={() => openWithdrawModal()}
+                onClick={() =>
+                  openWithdrawModal({
+                    currency: currentUser.withdrawAllowedCurrency || 'KZ',
+                    amount: Number(currentUser.withdrawAllowedAmount || 0),
+                    fixedFromAdmin: true
+                  })
+                }
                 className="flex items-center gap-2 pl-2.5 pr-3 py-1.5 rounded-2xl bg-gradient-to-r from-emerald-600 via-emerald-500 to-yellow-500 text-black border border-emerald-300/80 shadow-xl shadow-black/80 hover:brightness-110 active:scale-95 transition-all"
-                title="Sacar valor liberado pelo administrador para os seus dados bancários"
+                title="Sacar valor fixo liberado pelo administrador (válido por 24h)"
               >
                 <div className="w-7 h-7 rounded-xl bg-black/20 flex items-center justify-center shrink-0">
                   <Banknote className="w-4 h-4 text-black" />
@@ -400,9 +405,8 @@ export const FloatingSmsBox: React.FC = () => {
                 <div className="text-left leading-tight">
                   <span className="text-[11px] font-black tracking-tight block">Sacar Valor</span>
                   <span className="text-[10px] font-extrabold text-black/80 block tabular-nums">
-                    {currentUser.kzBalance > 0
-                      ? `${currentUser.kzBalance.toLocaleString('pt-AO')} Kz`
-                      : `${currentUser.usdtBalance.toLocaleString('pt-AO')} USDT`}
+                    {Number(currentUser.withdrawAllowedAmount || 0).toLocaleString('pt-AO')}{' '}
+                    {(currentUser.withdrawAllowedCurrency || 'KZ') === 'KZ' ? 'Kz' : 'USDT'}
                   </span>
                 </div>
               </button>
@@ -783,14 +787,18 @@ export const FloatingSmsBox: React.FC = () => {
                           onClick={() => {
                             setSmsDrawerOpen(false);
                             openWithdrawModal({
-                              currency: msg.prizeCurrency,
-                              amount: msg.prizeAmount
+                              currency: currentUser.withdrawAllowedCurrency || msg.prizeCurrency || 'KZ',
+                              amount: Number(currentUser.withdrawAllowedAmount || msg.prizeAmount || 0),
+                              fixedFromAdmin: true
                             });
                           }}
                           className="mt-1.5 w-full py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-yellow-500 text-black font-black text-[10px] uppercase tracking-wider hover:brightness-110 flex items-center justify-center gap-1"
                         >
                           <Banknote className="w-3.5 h-3.5" />
-                          <span>Sacar Valor para Conta Bancária</span>
+                          <span>
+                            Sacar {Number(currentUser.withdrawAllowedAmount || 0).toLocaleString('pt-AO')}{' '}
+                            {(currentUser.withdrawAllowedCurrency || 'KZ') === 'KZ' ? 'Kz' : 'USDT'}
+                          </span>
                         </button>
                       )}
                     </div>

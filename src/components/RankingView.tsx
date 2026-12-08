@@ -9,12 +9,12 @@ export const RankingView: React.FC = () => {
   const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'all'>('weekly');
 
   const LEAGUES: { name: PlayerCategory; color: string; desc: string; icon: string }[] = [
-    { name: 'Bronze', color: 'from-amber-700 to-amber-900', desc: 'Iniciantes até 1.000 pts', icon: '🥉' },
-    { name: 'Prata', color: 'from-slate-400 to-slate-600', desc: 'Aspirantes 1.000–3.000 pts', icon: '🥈' },
-    { name: 'Ouro', color: 'from-yellow-400 to-amber-600', desc: 'Veteranos 3.000–5.000 pts', icon: '🥇' },
-    { name: 'Platina', color: 'from-cyan-400 to-blue-600', desc: 'Mestres 5.000–7.500 pts', icon: '💠' },
-    { name: 'Diamante', color: 'from-blue-400 to-indigo-600', desc: 'Elite 7.500–9.000 pts', icon: '💎' },
-    { name: 'Lenda N', color: 'from-red-600 to-yellow-500', desc: 'Campeões Nacionais > 9.000 pts', icon: '👑' }
+    { name: 'Bronze', color: 'from-amber-700 to-amber-900', desc: 'Categoria Inicial N', icon: '🥉' },
+    { name: 'Prata', color: 'from-slate-400 to-slate-600', desc: 'Categoria Prata N', icon: '🥈' },
+    { name: 'Ouro', color: 'from-yellow-400 to-amber-600', desc: 'Categoria Ouro N', icon: '🥇' },
+    { name: 'Platina', color: 'from-cyan-400 to-blue-600', desc: 'Categoria Platina N', icon: '💠' },
+    { name: 'Diamante', color: 'from-blue-400 to-indigo-600', desc: 'Categoria Elite N', icon: '💎' },
+    { name: 'Lenda N', color: 'from-red-600 to-yellow-500', desc: 'Lenda Oficial N', icon: '👑' }
   ];
 
   return (
@@ -54,11 +54,16 @@ export const RankingView: React.FC = () => {
         </div>
       </div>
 
-      {/* LEAGUES PROGRESSION SCROLL (matching user reference image) */}
+      {/* LEAGUES PROGRESSION SCROLL */}
       <div className="rounded-2xl p-5 bg-gradient-to-r from-neutral-900 via-neutral-900 to-neutral-950 border border-neutral-800">
-        <span className="text-[11px] font-extrabold uppercase tracking-widest text-neutral-400 block mb-3">
-          Categorias & Emblemas Oficiais N
-        </span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-3">
+          <span className="text-[11px] font-extrabold uppercase tracking-widest text-neutral-400 block">
+            Categorias & Emblemas Oficiais N
+          </span>
+          <span className="text-[11px] text-yellow-400/90 font-semibold">
+            Atribuídas exclusivamente pelo Administrador N (vitórias contam nas estatísticas)
+          </span>
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {LEAGUES.map((league) => (
             <div

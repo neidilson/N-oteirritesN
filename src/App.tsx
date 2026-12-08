@@ -24,6 +24,7 @@ function MainLayout() {
   const {
     activeTab,
     setActiveTab,
+    currentUser,
     isLoggedIn,
     authLoading,
     notifications,
@@ -121,12 +122,17 @@ function MainLayout() {
                           type="button"
                           onClick={() => {
                             setBannerQueue((prev) => prev.filter((item) => item.id !== notif.id));
-                            openWithdrawModal();
+                            openWithdrawModal({
+                              currency: currentUser.withdrawAllowedCurrency || 'KZ',
+                              amount: Number(currentUser.withdrawAllowedAmount || 0),
+                              fixedFromAdmin: true
+                            });
                           }}
                           className="text-[10px] font-black text-black bg-gradient-to-r from-emerald-400 to-yellow-400 px-2.5 py-1 rounded-lg hover:brightness-110 flex items-center gap-1"
                         >
                           <Banknote className="w-3 h-3" />
-                          Sacar Valor
+                          Sacar Valor ({Number(currentUser.withdrawAllowedAmount || 0).toLocaleString('pt-AO')}{' '}
+                          {(currentUser.withdrawAllowedCurrency || 'KZ') === 'KZ' ? 'Kz' : 'USDT'})
                         </button>
                       )}
                       <button

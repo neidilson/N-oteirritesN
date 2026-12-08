@@ -20,10 +20,11 @@ import {
   PalancaJetPublicState,
   BotDifficulty,
   OnlineUserPresence,
-  AdminSmsMessage
+  AdminSmsMessage,
+  PlayerCategory
 } from '../types';
 import { soundManager } from '../utils/soundEffects';
-import { getNextPosition } from '../utils/ludoRules';
+import { getNextPosition, LUDO_MIN_BET_KZ, LUDO_MIN_BET_USDT } from '../utils/ludoRules';
 import { BOARD_THEMES } from '../utils/boardThemes';
 import { getBaseCaptureSkill } from '../utils/captureSkills';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
@@ -99,7 +100,9 @@ interface GameContextType {
   releaseAdminSeatToBot: (roomId?: string) => void;
   startMatch: () => void;
   leaveCurrentRoom: () => void;
-  restartMatch: () => void;
+  restartMatch: (confirmForfeit?: boolean) => void;
+  pauseMatch: () => void;
+  resumeMatch: () => void;
   rollDice: (options?: { instant?: boolean }) => void;
   movePiece: (pieceIndex: number) => void;
   respondSurrenderOffer: (decision: 'continue' | 'accept_defeat') => void;
@@ -125,8 +128,8 @@ interface GameContextType {
   // Quick Withdraw Modal (when admin sends/validates funds)
   canQuickWithdraw: boolean;
   withdrawModalOpen: boolean;
-  withdrawPrefill: { currency?: Currency; amount?: number } | null;
-  openWithdrawModal: (prefill?: { currency?: Currency; amount?: number }) => void;
+  withdrawPrefill: { currency?: Currency; amount?: number; fixedFromAdmin?: boolean } | null;
+  openWithdrawModal: (prefill?: { currency?: Currency; amount?: number; fixedFromAdmin?: boolean }) => void;
   closeWithdrawModal: () => void;
   // Support Actions
   sendSupportMessage: (text: string, subject?: string) => Promise<ActionResult>;
@@ -144,11 +147,33 @@ interface GameContextType {
   adminReplySupport: (ticketId: string, text: string) => Promise<ActionResult>;
   adminToggleUserSuspension: (userId: string) => Promise<ActionResult>;
   adminSetUserBotDifficulty: (userId: string, difficulty: BotDifficulty) => Promise<ActionResult>;
+  adminSetUserCategory: (userId: string, category: PlayerCategory) => Promise<ActionResult>;
+  adminAdjustPlayerEarnings: (params: {
+    userId: string;
+    newEarnedKz: number;
+    newKzBalance?: number;
+    newWins?: number;
+    reason?: string;
+    invalidateMatchIds?: string[];
+  }) => Promise<ActionResult>;
+  adminSetMatchInvalidity: (params: {
+    matchId: string;
+    isInvalid: boolean;
+    reason?: string;
+  }) => Promise<ActionResult>;
+  adminTogglePlayerTheme: (params: {
+    userId: string;
+    themeId: BoardThemeId;
+    unlocked: boolean;
+  }) => Promise<ActionResult>;
+  matchConfirmation: { id: string; roomCode: string; message: string } | null;
+  clearMatchConfirmation: () => void;
   adminSendWithdrawToPlayer: (params: {
     userId: string;
     enabled: boolean;
     amount?: number;
     currency?: Currency;
+    creditBalance?: boolean;
     reason?: string;
   }) => Promise<ActionResult>;
   // Floating Admin SMS & Prize Chat
@@ -412,11 +437,22 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [smsDrawerOpen, setSmsDrawerOpen] = useState<boolean>(false);
   const [smsSelectedAdminPlayerId, setSmsSelectedAdminPlayerId] = useState<string>('');
   const [withdrawModalOpen, setWithdrawModalOpen] = useState<boolean>(false);
-  const [withdrawPrefill, setWithdrawPrefill] = useState<{ currency?: Currency; amount?: number } | null>(null);
+  const [withdrawPrefill, setWithdrawPrefill] = useState<{
+    currency?: Currency;
+    amount?: number;
+    fixedFromAdmin?: boolean;
+  } | null>(null);
+  const [withdrawClockMs, setWithdrawClockMs] = useState<number>(() => Date.now());
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [rankingList, setRankingList] = useState<RankingPlayer[]>([]);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
   const [jetState, setJetState] = useState<PalancaJetPublicState | null>(null);
+  const [matchConfirmation, setMatchConfirmation] = useState<{
+    id: string;
+    roomCode: string;
+    message: string;
+  } | null>(null);
+  const clearMatchConfirmation = useCallback(() => setMatchConfirmation(null), []);
 
   const [pushVapidPublicKey, setPushVapidPublicKey] = useState<string | null>(null);
   const [pushAvailableOnServer, setPushAvailableOnServer] = useState<boolean>(false);
@@ -510,6 +546,13 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const clearRoomError = () => setRoomError(null);
+
+  useEffect(() => {
+    if (!currentUser.withdrawEnabled || !currentUser.withdrawExpiresAt) return;
+    setWithdrawClockMs(Date.now());
+    const id = setInterval(() => setWithdrawClockMs(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, [currentUser.withdrawEnabled, currentUser.withdrawExpiresAt]);
 
   const exchangeRate = {
     usdToKz: 915.5,
@@ -902,6 +945,18 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setSelectedRoomId(joinedRoom.id);
           setActiveTab('game');
           setRoomError(null);
+          return;
+        }
+
+        if (type === 'match:confirmed') {
+          const message = String(msg.message || 'Aposta confirmada e partida iniciada!');
+          const roomCode = String(msg.roomCode || '');
+          soundManager.playCoin();
+          setMatchConfirmation({
+            id: `mc_${Date.now()}`,
+            roomCode,
+            message
+          });
           return;
         }
 
@@ -1472,10 +1527,20 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     sendWs({ type: 'room:start', roomId: selectedRoom.id });
   };
 
-  const restartMatch = () => {
+  const restartMatch = (confirmForfeit?: boolean) => {
     if (!selectedRoom) return;
     soundManager.playDiceRoll();
-    sendWs({ type: 'game:restart', roomId: selectedRoom.id });
+    sendWs({ type: 'game:restart', roomId: selectedRoom.id, confirmForfeit: Boolean(confirmForfeit) });
+  };
+
+  const pauseMatch = () => {
+    if (!selectedRoom) return;
+    sendWs({ type: 'room:pause', roomId: selectedRoom.id });
+  };
+
+  const resumeMatch = () => {
+    if (!selectedRoom) return;
+    sendWs({ type: 'room:resume', roomId: selectedRoom.id });
   };
 
   const sendChatMessage = (text: string) => {
@@ -1494,21 +1559,29 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     preferredColor?: PlayerColor;
     boardTheme?: BoardThemeId;
   }): string => {
-    const isDemoMatch = walletMode === 'DEMO' || params.betAmount === 0;
+    const isDemoMatch = walletMode === 'DEMO';
+    const minAllowed = params.currency === 'USDT' ? LUDO_MIN_BET_USDT : LUDO_MIN_BET_KZ;
 
-    if (params.betAmount > 0 && !isDemoMatch) {
-      if (params.currency === 'KZ' && currentUser.kzBalance < params.betAmount) {
-        setRoomError(
-          'Saldo Real KZ insuficiente para esta aposta. Use o Modo DEMO ou valor 0 Kz (Amigável) para jogar grátis!'
-        );
-        return '';
-      }
-      if (params.currency === 'USDT' && currentUser.usdtBalance < params.betAmount) {
-        setRoomError(
-          'Saldo Real USDT insuficiente para esta aposta. Use o Modo DEMO ou valor 0 (Amigável)!'
-        );
-        return '';
-      }
+    if (!Number.isFinite(params.betAmount) || params.betAmount < minAllowed) {
+      setRoomError(
+        params.currency === 'USDT'
+          ? `Valor mínimo de aposta: ${LUDO_MIN_BET_USDT} USDT`
+          : `Valor mínimo de aposta: ${LUDO_MIN_BET_KZ} Kz`
+      );
+      return '';
+    }
+
+    const available = isDemoMatch
+      ? params.currency === 'KZ'
+        ? currentUser.demoKzBalance ?? 0
+        : currentUser.demoUsdtBalance ?? 0
+      : params.currency === 'KZ'
+      ? currentUser.kzBalance
+      : currentUser.usdtBalance;
+
+    if (available < params.betAmount) {
+      setRoomError('Saldo insuficiente');
+      return '';
     }
 
     const unlocked = currentUser.unlockedThemes || ['classic'];
@@ -1938,17 +2011,25 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: true, transaction: res.data.transaction };
   };
 
-  const openWithdrawModal = useCallback((prefill?: { currency?: Currency; amount?: number }) => {
-    setWithdrawPrefill(prefill || null);
-    setWithdrawModalOpen(true);
-  }, []);
+  const openWithdrawModal = useCallback(
+    (prefill?: { currency?: Currency; amount?: number; fixedFromAdmin?: boolean }) => {
+      setWithdrawPrefill(prefill || null);
+      setWithdrawModalOpen(true);
+    },
+    []
+  );
 
   const closeWithdrawModal = useCallback(() => {
     setWithdrawModalOpen(false);
     setWithdrawPrefill(null);
   }, []);
 
-  const canQuickWithdraw = isLoggedIn && Boolean(currentUser.withdrawEnabled);
+  const canQuickWithdraw =
+    isLoggedIn &&
+    Boolean(currentUser.withdrawEnabled) &&
+    Number(currentUser.withdrawAllowedAmount || 0) > 0 &&
+    (!currentUser.withdrawExpiresAt ||
+      withdrawClockMs < new Date(currentUser.withdrawExpiresAt).getTime());
 
   // ---------- Support ----------
 
@@ -2095,11 +2176,111 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { ok: true };
   };
 
+  const adminSetUserCategory = async (
+    userId: string,
+    category: PlayerCategory
+  ): Promise<ActionResult> => {
+    if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const res = await apiJson<{ user: User; overview: AdminOverview }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/category`,
+      { method: 'PATCH', token: adminToken, body: { category } }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    void refreshRanking();
+    return { ok: true };
+  };
+
+  const adminAdjustPlayerEarnings = async (params: {
+    userId: string;
+    newEarnedKz: number;
+    newKzBalance?: number;
+    newWins?: number;
+    reason?: string;
+    invalidateMatchIds?: string[];
+  }): Promise<ActionResult> => {
+    if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const res = await apiJson<{ user: User; overview: AdminOverview }>(
+      `/api/admin/users/${encodeURIComponent(params.userId)}/adjust-earnings`,
+      {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          newEarnedKz: params.newEarnedKz,
+          newKzBalance: params.newKzBalance,
+          newWins: params.newWins,
+          reason: params.reason,
+          invalidateMatchIds: params.invalidateMatchIds
+        }
+      }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    if (res.data.user && res.data.user.id === currentUserRef.current.id) {
+      setCurrentUser((prev) => ({ ...res.data.user, role: prev.role }));
+    }
+    void refreshRanking();
+    return { ok: true };
+  };
+
+  const adminSetMatchInvalidity = async (params: {
+    matchId: string;
+    isInvalid: boolean;
+    reason?: string;
+  }): Promise<ActionResult> => {
+    if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const res = await apiJson<{ match: MatchHistoryEntry; overview: AdminOverview }>(
+      `/api/admin/matches/${encodeURIComponent(params.matchId)}/invalidate`,
+      {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          isInvalid: params.isInvalid,
+          reason: params.reason
+        }
+      }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    void refreshRanking();
+    return { ok: true };
+  };
+
+  const adminTogglePlayerTheme = async (params: {
+    userId: string;
+    themeId: BoardThemeId;
+    unlocked: boolean;
+  }): Promise<ActionResult> => {
+    if (!adminToken) return { ok: false, error: 'Sessão administrativa expirada.' };
+    const res = await apiJson<{ user: User; overview: AdminOverview }>(
+      `/api/admin/users/${encodeURIComponent(params.userId)}/themes`,
+      {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          themeId: params.themeId,
+          unlocked: params.unlocked
+        }
+      }
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    soundManager.playCoin();
+    if (res.data.overview) setAdminOverview(res.data.overview);
+    if (res.data.user && res.data.user.id === currentUserRef.current.id) {
+      setCurrentUser((prev) => ({ ...res.data.user, role: prev.role }));
+    }
+    return { ok: true };
+  };
+
   const adminSendWithdrawToPlayer = async (params: {
     userId: string;
     enabled: boolean;
     amount?: number;
     currency?: Currency;
+    creditBalance?: boolean;
     reason?: string;
   }): Promise<ActionResult> => {
     const token = adminTokenRef.current;
@@ -2116,6 +2297,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         enabled: params.enabled,
         amount: params.amount,
         currency: params.currency,
+        creditBalance: Boolean(params.creditBalance),
         reason: params.reason
       }
     });
@@ -2323,6 +2505,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         startMatch,
         leaveCurrentRoom,
         restartMatch,
+        pauseMatch,
+        resumeMatch,
         rollDice,
         movePiece,
         respondSurrenderOffer,
@@ -2340,6 +2524,12 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminReplySupport,
         adminToggleUserSuspension,
         adminSetUserBotDifficulty,
+        adminSetUserCategory,
+        adminAdjustPlayerEarnings,
+        adminSetMatchInvalidity,
+        adminTogglePlayerTheme,
+        matchConfirmation,
+        clearMatchConfirmation,
         isAdminUnlocked,
         unlockAdmin,
         lockAdmin,

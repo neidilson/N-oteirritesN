@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { EditProfileModal } from './EditProfileModal';
 import { resolvePlayerAvatar, getAvatarFilter } from '../utils/avatarHelper';
+import { LUDO_MIN_BET_KZ } from '../utils/ludoRules';
 
 export const DashboardView: React.FC = () => {
   const {
@@ -112,11 +113,20 @@ export const DashboardView: React.FC = () => {
               <div className="flex items-center gap-3 mt-4 flex-wrap">
                 <button
                   onClick={() => {
-                    const freeOrAffordable = rooms.find(
-                      (r) => r.status === 'WAITING' && r.players.length < r.maxPlayers && r.betAmount === 0
-                    );
-                    if (freeOrAffordable) {
-                      joinRoom(freeOrAffordable.id);
+                    const isDemo = walletMode === 'DEMO';
+                    const affordable = rooms.find((r) => {
+                      if (r.status !== 'WAITING' || r.players.length >= r.maxPlayers) return false;
+                      const avail = isDemo
+                        ? r.currency === 'KZ'
+                          ? (currentUser.demoKzBalance ?? 0)
+                          : (currentUser.demoUsdtBalance ?? 0)
+                        : r.currency === 'KZ'
+                        ? currentUser.kzBalance
+                        : currentUser.usdtBalance;
+                      return avail >= r.betAmount;
+                    });
+                    if (affordable) {
+                      joinRoom(affordable.id);
                     } else {
                       setActiveTab('rooms');
                     }
@@ -142,11 +152,18 @@ export const DashboardView: React.FC = () => {
                 {canQuickWithdraw && (
                   <button
                     type="button"
-                    onClick={() => openWithdrawModal()}
+                    onClick={() =>
+                      openWithdrawModal({
+                        currency: currentUser.withdrawAllowedCurrency || 'KZ',
+                        amount: Number(currentUser.withdrawAllowedAmount || 0),
+                        fixedFromAdmin: true
+                      })
+                    }
                     className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-yellow-500 text-black font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 hover:brightness-110 active:scale-95 transition-all"
                   >
                     <Banknote className="w-4 h-4" />
-                    Sacar Valor
+                    Sacar Valor ({Number(currentUser.withdrawAllowedAmount || 0).toLocaleString('pt-AO')}{' '}
+                    {(currentUser.withdrawAllowedCurrency || 'KZ') === 'KZ' ? 'Kz' : 'USDT'})
                   </button>
                 )}
               </div>
@@ -403,9 +420,9 @@ export const DashboardView: React.FC = () => {
             <button
               onClick={() =>
                 createRoom({
-                  name: `Treino vs Bot`,
+                  name: 'Duelo vs Bot (IA)',
                   currency: 'KZ',
-                  betAmount: 0,
+                  betAmount: LUDO_MIN_BET_KZ,
                   maxPlayers: 2,
                   isPrivate: true,
                   withBots: true
@@ -414,7 +431,7 @@ export const DashboardView: React.FC = () => {
               className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg transition-all"
             >
               <Bot className="w-4 h-4" />
-              Jogar vs Bot (IA)
+              Jogar vs Bot ({LUDO_MIN_BET_KZ} Kz)
             </button>
 
             <button
@@ -422,7 +439,7 @@ export const DashboardView: React.FC = () => {
                 createRoom({
                   name: `Sala de ${currentUser.name.split(' ')[0]}`,
                   currency: 'KZ',
-                  betAmount: 0,
+                  betAmount: LUDO_MIN_BET_KZ,
                   maxPlayers: 2,
                   isPrivate: true,
                   withBots: false
@@ -431,7 +448,7 @@ export const DashboardView: React.FC = () => {
               className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg transition-all"
             >
               <PlusCircle className="w-4 h-4" />
-              Criar Sala p/ Amigo
+              Criar Sala p/ Amigo ({LUDO_MIN_BET_KZ} Kz)
             </button>
           </div>
         </div>
@@ -512,9 +529,7 @@ export const DashboardView: React.FC = () => {
                       <span>{room.players.length}/{room.maxPlayers} Jogadores Reais</span>
                       <span>·</span>
                       <span className="text-emerald-400 font-bold">
-                        {room.betAmount === 0
-                          ? 'Amigável (Grátis)'
-                          : `Prémio: ${room.prizePool.toLocaleString('pt-AO')} ${room.currency}`}
+                        Entrada: {room.betAmount.toLocaleString('pt-AO')} {room.currency} · Prémio: {room.prizePool.toLocaleString('pt-AO')} {room.currency}
                       </span>
                     </div>
                   </div>

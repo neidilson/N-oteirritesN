@@ -53,6 +53,7 @@ export const WithdrawModal: React.FC = () => {
 
   const minKz = Math.max(100, Math.round(platformConfig.minWithdrawKz ?? 500));
   const minUsdt = 5;
+  const isFixedFromAdmin = Boolean(withdrawPrefill?.fixedFromAdmin && Number(withdrawPrefill?.amount || 0) > 0);
 
   useEffect(() => {
     if (!withdrawModalOpen) return;
@@ -65,10 +66,17 @@ export const WithdrawModal: React.FC = () => {
 
     const targetCurrency: Currency =
       withdrawPrefill?.currency ||
+      currentUser.withdrawAllowedCurrency ||
       (currentUser.kzBalance > 0 ? 'KZ' : currentUser.usdtBalance > 0 ? 'USDT' : 'KZ');
 
     setCurrency(targetCurrency);
     setMethod(targetCurrency === 'KZ' ? 'IBAN' : 'BINANCE');
+
+    if (withdrawPrefill?.fixedFromAdmin && Number(withdrawPrefill?.amount || 0) > 0) {
+      const fixedAmt = Number(withdrawPrefill.amount);
+      setAmount(targetCurrency === 'KZ' ? Math.round(fixedAmt) : Number(fixedAmt.toFixed(4)));
+      return;
+    }
 
     if (targetCurrency === 'KZ') {
       const preferred = withdrawPrefill?.amount
@@ -88,6 +96,7 @@ export const WithdrawModal: React.FC = () => {
     currentUser.phone,
     currentUser.kzBalance,
     currentUser.usdtBalance,
+    currentUser.withdrawAllowedCurrency,
     minKz
   ]);
 
@@ -98,6 +107,7 @@ export const WithdrawModal: React.FC = () => {
   const fee = currency === 'KZ' ? 100 : 1;
 
   const handleCurrencyChange = (nextCurrency: Currency) => {
+    if (isFixedFromAdmin) return;
     setCurrency(nextCurrency);
     setErrorMsg(null);
     if (nextCurrency === 'KZ') {
@@ -299,8 +309,9 @@ export const WithdrawModal: React.FC = () => {
               <div className="grid grid-cols-2 gap-2 bg-neutral-950 p-1 rounded-xl border border-neutral-800">
                 <button
                   type="button"
+                  disabled={isFixedFromAdmin}
                   onClick={() => handleCurrencyChange('KZ')}
-                  className={`py-2 rounded-lg text-xs font-black transition-all ${
+                  className={`py-2 rounded-lg text-xs font-black transition-all disabled:opacity-60 ${
                     currency === 'KZ'
                       ? 'bg-red-600 text-white shadow'
                       : 'text-neutral-400 hover:text-white'
@@ -310,8 +321,9 @@ export const WithdrawModal: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  disabled={isFixedFromAdmin}
                   onClick={() => handleCurrencyChange('USDT')}
-                  className={`py-2 rounded-lg text-xs font-black transition-all ${
+                  className={`py-2 rounded-lg text-xs font-black transition-all disabled:opacity-60 ${
                     currency === 'USDT'
                       ? 'bg-emerald-600 text-white shadow'
                       : 'text-neutral-400 hover:text-white'
@@ -327,34 +339,40 @@ export const WithdrawModal: React.FC = () => {
                   <label className="text-xs font-bold text-neutral-300">
                     Valor a Sacar ({currency})
                   </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAmount(
-                          currency === 'KZ'
-                            ? Math.floor(availableBalance * 0.5)
-                            : Number((availableBalance * 0.5).toFixed(2))
-                        )
-                      }
-                      className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-[10px] font-bold text-neutral-300"
-                    >
-                      50%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAmount(
-                          currency === 'KZ'
-                            ? Math.floor(availableBalance)
-                            : Number(availableBalance.toFixed(2))
-                        )
-                      }
-                      className="px-2 py-0.5 rounded bg-emerald-900/60 hover:bg-emerald-800/70 text-[10px] font-black text-emerald-300 border border-emerald-600/40"
-                    >
-                      Tudo ({availableBalance.toLocaleString('pt-AO')})
-                    </button>
-                  </div>
+                  {isFixedFromAdmin ? (
+                    <span className="px-2 py-0.5 rounded bg-emerald-950 text-[10px] font-black text-emerald-300 border border-emerald-500/50">
+                      Valor Fixo Liberado pelo Admin (24h)
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAmount(
+                            currency === 'KZ'
+                              ? Math.floor(availableBalance * 0.5)
+                              : Number((availableBalance * 0.5).toFixed(2))
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-[10px] font-bold text-neutral-300"
+                      >
+                        50%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAmount(
+                            currency === 'KZ'
+                              ? Math.floor(availableBalance)
+                              : Number(availableBalance.toFixed(2))
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-emerald-900/60 hover:bg-emerald-800/70 text-[10px] font-black text-emerald-300 border border-emerald-600/40"
+                      >
+                        Tudo ({availableBalance.toLocaleString('pt-AO')})
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <input
                   type="number"
@@ -362,12 +380,16 @@ export const WithdrawModal: React.FC = () => {
                   max={availableBalance > 0 ? availableBalance : undefined}
                   step={currency === 'KZ' ? 100 : 1}
                   value={amount}
-                  onChange={(e) => setAmount(Number(e.target.value) || 0)}
-                  className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-2.5 text-sm font-mono font-black text-yellow-300 focus:outline-none focus:border-emerald-500"
+                  readOnly={isFixedFromAdmin}
+                  disabled={isFixedFromAdmin}
+                  onChange={(e) => {
+                    if (!isFixedFromAdmin) setAmount(Number(e.target.value) || 0);
+                  }}
+                  className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-2.5 text-sm font-mono font-black text-yellow-300 focus:outline-none focus:border-emerald-500 disabled:opacity-80 disabled:cursor-not-allowed"
                 />
                 <div className="flex justify-between text-[10px] text-neutral-400">
                   <span>Mínimo: {minAmount.toLocaleString('pt-AO')} {currency}</span>
-                  <span>Taxa: {fee} {currency}</span>
+                  <span>Taxa: {fee} {currency} · Retém apenas este saque</span>
                 </div>
               </div>
 

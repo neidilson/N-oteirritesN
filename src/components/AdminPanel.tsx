@@ -34,7 +34,11 @@ import {
   Send,
   Megaphone,
   CheckCheck,
-  Banknote
+  Banknote,
+  Calendar,
+  History,
+  ExternalLink,
+  ShieldCheck
 } from 'lucide-react';
 import {
   Transaction,
@@ -42,12 +46,55 @@ import {
   ThemePriceConfig,
   Currency,
   PalancaJetConfig,
-  AdminPlayerSummary
+  AdminPlayerSummary,
+  PlayerCategory
 } from '../types';
 import { COLOR_HEX } from '../utils/ludoRules';
 import { BOARD_THEME_LIST } from '../utils/boardThemes';
 import { DEFAULT_JET_CONFIG, sanitizeJetConfig } from '../utils/palancaJetEngine';
 import { resolvePlayerAvatar } from '../utils/avatarHelper';
+
+const ALL_PLAYER_CATEGORIES: PlayerCategory[] = [
+  'Bronze',
+  'Prata',
+  'Ouro',
+  'Platina',
+  'Diamante',
+  'Lenda N'
+];
+
+function extractIsoDate(iso?: string, fallbackDisplay?: string): string {
+  if (iso && typeof iso === 'string') {
+    const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) return m[1];
+  }
+  if (fallbackDisplay && typeof fallbackDisplay === 'string') {
+    const pt = fallbackDisplay.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+    if (pt) return `${pt[3]}-${pt[2]}-${pt[1]}`;
+    const isoMatch = fallbackDisplay.match(/(\d{4}-\d{2}-\d{2})/);
+    if (isoMatch) return isoMatch[1];
+  }
+  return '';
+}
+
+function sanitizeAttachmentUrl(raw?: string): { safeUrl: string | null; isPdf: boolean } {
+  if (!raw || typeof raw !== 'string') return { safeUrl: null, isPdf: false };
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('data:image/')) return { safeUrl: trimmed, isPdf: false };
+  if (trimmed.startsWith('data:application/pdf')) return { safeUrl: trimmed, isPdf: true };
+  try {
+    const parsed = new URL(trimmed, window.location.origin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return {
+        safeUrl: parsed.href,
+        isPdf: parsed.pathname.toLowerCase().endsWith('.pdf')
+      };
+    }
+  } catch {
+    // invalid URL
+  }
+  return { safeUrl: null, isPdf: false };
+}
 
 export const AdminPanel: React.FC = () => {
   const {
@@ -67,6 +114,10 @@ export const AdminPanel: React.FC = () => {
     adminReplySupport,
     adminToggleUserSuspension,
     adminSetUserBotDifficulty,
+    adminSetUserCategory,
+    adminAdjustPlayerEarnings,
+    adminSetMatchInvalidity,
+    adminTogglePlayerTheme,
     adminSendWithdrawToPlayer,
     spectateRoomAsAdmin,
     takeoverBotInRoom,
@@ -94,7 +145,7 @@ export const AdminPanel: React.FC = () => {
     setSmsDrawerOpen
   } = useGame();
 
-  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'bonus' | 'sms' | 'treasury' | 'rooms' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
+  const [adminTab, setAdminTab] = useState<'kpis' | 'players' | 'finances' | 'deposits2026' | 'bonus' | 'sms' | 'treasury' | 'rooms' | 'matches' | 'support' | 'payments' | 'rules' | 'jet'>('kpis');
   const [searchTerm, setSearchTerm] = useState('');
   const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [adminReplyText, setAdminReplyText] = useState('');
@@ -103,6 +154,37 @@ export const AdminPanel: React.FC = () => {
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [adminActionError, setAdminActionError] = useState<string | null>(null);
   const [isRefreshingOverview, setIsRefreshingOverview] = useState(false);
+
+  // Depósitos 2026 filters
+  const [dep2026Player, setDep2026Player] = useState('');
+  const [dep2026Reference, setDep2026Reference] = useState('');
+  const [dep2026Method, setDep2026Method] = useState<'ALL' | 'MULTICAIXA_EXPRESS' | 'IBAN' | 'CRYPTO'>('ALL');
+  const [dep2026StartDate, setDep2026StartDate] = useState('');
+  const [dep2026EndDate, setDep2026EndDate] = useState('');
+
+  // Histórico de Partidas filters
+  const [matchSubView, setMatchSubView] = useState<'matches' | 'players'>('matches');
+  const [matchFilterPlayer, setMatchFilterPlayer] = useState('');
+  const [matchFilterStartDate, setMatchFilterStartDate] = useState('');
+  const [matchFilterEndDate, setMatchFilterEndDate] = useState('');
+  const [matchFilterMinBet, setMatchFilterMinBet] = useState('');
+  const [matchFilterMaxBet, setMatchFilterMaxBet] = useState('');
+  const [matchFilterResult, setMatchFilterResult] = useState<'ALL' | 'WIN' | 'LOSS'>('ALL');
+  const [matchFilterCurrency, setMatchFilterCurrency] = useState<'ALL' | 'KZ' | 'USDT'>('ALL');
+  const [matchFilterValidity, setMatchFilterValidity] = useState<'ALL' | 'VALID' | 'INVALID'>('ALL');
+
+  // Per-player Free Board Themes modal
+  const [themesModalPlayerId, setThemesModalPlayerId] = useState<string | null>(null);
+  const [themesFeedback, setThemesFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Per-player Adjust Earnings modal
+  const [adjustTargetPlayer, setAdjustTargetPlayer] = useState<AdminPlayerSummary | null>(null);
+  const [adjustNewEarnedKz, setAdjustNewEarnedKz] = useState<number>(2000);
+  const [adjustAlsoBalance, setAdjustAlsoBalance] = useState<boolean>(true);
+  const [adjustNewBalanceKz, setAdjustNewBalanceKz] = useState<number>(2000);
+  const [adjustNewWins, setAdjustNewWins] = useState<string>('');
+  const [adjustReason, setAdjustReason] = useState<string>('Uso abusivo do botão Recomeçar');
+  const [adjustFeedback, setAdjustFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // SMS & Prize Chat tab state
   const [smsSearchTerm, setSmsSearchTerm] = useState('');
@@ -116,7 +198,7 @@ export const AdminPanel: React.FC = () => {
   // Per-player Withdraw ("Enviar Saque") modal state
   const [withdrawTargetPlayer, setWithdrawTargetPlayer] = useState<Pick<
     AdminPlayerSummary,
-    'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled'
+    'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled' | 'withdrawAllowedAmount' | 'withdrawAllowedCurrency' | 'withdrawExpiresAt'
   > | null>(null);
   const [withdrawSendWithCredit, setWithdrawSendWithCredit] = useState(false);
   const [withdrawSendCurrency, setWithdrawSendCurrency] = useState<Currency>('KZ');
@@ -125,12 +207,28 @@ export const AdminPanel: React.FC = () => {
   const [withdrawModalFeedback, setWithdrawModalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const openWithdrawAccessModal = (
-    player: Pick<AdminPlayerSummary, 'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled'>
+    player: Pick<
+      AdminPlayerSummary,
+      'id' | 'name' | 'phone' | 'kzBalance' | 'usdtBalance' | 'withdrawEnabled' | 'withdrawAllowedAmount' | 'withdrawAllowedCurrency' | 'withdrawExpiresAt'
+    >
   ) => {
     setWithdrawTargetPlayer(player);
     setWithdrawSendWithCredit(false);
-    setWithdrawSendCurrency(player.usdtBalance > 0 && player.kzBalance <= 0 ? 'USDT' : 'KZ');
-    setWithdrawSendAmount(player.usdtBalance > 0 && player.kzBalance <= 0 ? 10 : 5000);
+    const prefCurr: Currency =
+      player.withdrawAllowedCurrency ||
+      (player.usdtBalance > 0 && player.kzBalance <= 0 ? 'USDT' : 'KZ');
+    setWithdrawSendCurrency(prefCurr);
+    const defaultAmt =
+      player.withdrawAllowedAmount && player.withdrawAllowedAmount > 0
+        ? player.withdrawAllowedAmount
+        : prefCurr === 'USDT'
+        ? player.usdtBalance > 0
+          ? Number(player.usdtBalance.toFixed(2))
+          : 10
+        : player.kzBalance > 0
+        ? Math.floor(player.kzBalance)
+        : 5000;
+    setWithdrawSendAmount(defaultAmt);
     setWithdrawSendReason('');
     setWithdrawModalFeedback(null);
   };
@@ -209,6 +307,246 @@ export const AdminPanel: React.FC = () => {
   const allTransactions = adminOverview?.transactions ?? transactions;
   const allTickets = adminOverview?.supportTickets ?? supportTickets;
   const allMatches = adminOverview?.matchHistory ?? [];
+  const categoryHistoryList = adminOverview?.categoryHistory ?? [];
+  const earningsAdjustmentsList = adminOverview?.earningsAdjustments ?? [];
+  const themeGrantHistoryList = adminOverview?.themeGrantHistory ?? [];
+  const themesTargetPlayer = useMemo(
+    () => (themesModalPlayerId ? allPlayers.find((p) => p.id === themesModalPlayerId) || null : null),
+    [allPlayers, themesModalPlayerId]
+  );
+
+  const deposits2026Source = useMemo(() => {
+    if (adminOverview?.deposits2026) return adminOverview.deposits2026;
+    return allTransactions.filter((t) => {
+      if (t.type !== 'DEPOSIT') return false;
+      if (t.status !== 'Confirmado' && t.status !== 'Pago') return false;
+      if (String(t.reference || '').startsWith('REFUND-')) return false;
+      const d = extractIsoDate(t.createdAtIso, t.createdAt);
+      return d.startsWith('2026');
+    });
+  }, [adminOverview?.deposits2026, allTransactions]);
+
+  const filteredDeposits2026 = useMemo(() => {
+    const pq = dep2026Player.trim().toLowerCase();
+    const rq = dep2026Reference.trim().toLowerCase();
+    return deposits2026Source.filter((tx) => {
+      if (pq && !tx.userName.toLowerCase().includes(pq)) return false;
+      if (rq && !(tx.reference || '').toLowerCase().includes(rq)) return false;
+      if (dep2026Method === 'MULTICAIXA_EXPRESS' && tx.method !== 'MULTICAIXA_EXPRESS') return false;
+      if (dep2026Method === 'IBAN' && tx.method !== 'IBAN') return false;
+      if (dep2026Method === 'CRYPTO' && tx.currency !== 'USDT' && tx.method !== 'BINANCE' && tx.method !== 'BYBIT' && tx.method !== 'AIRTM') return false;
+      const txDay = extractIsoDate(tx.createdAtIso, tx.createdAt);
+      if (dep2026StartDate && (!txDay || txDay < dep2026StartDate)) return false;
+      if (dep2026EndDate && (!txDay || txDay > dep2026EndDate)) return false;
+      return true;
+    });
+  }, [deposits2026Source, dep2026Player, dep2026Reference, dep2026Method, dep2026StartDate, dep2026EndDate]);
+
+  const deposits2026Totals = useMemo(() => {
+    let mcxKz = 0;
+    let mcxCount = 0;
+    let ibanKz = 0;
+    let ibanCount = 0;
+    let usdtTotal = 0;
+    let usdtCount = 0;
+    for (const tx of filteredDeposits2026) {
+      if (tx.currency === 'USDT' || tx.method === 'BINANCE' || tx.method === 'BYBIT' || tx.method === 'AIRTM') {
+        usdtTotal += tx.amount;
+        usdtCount++;
+      } else if (tx.method === 'MULTICAIXA_EXPRESS') {
+        mcxKz += tx.amount;
+        mcxCount++;
+      } else if (tx.method === 'IBAN') {
+        ibanKz += tx.amount;
+        ibanCount++;
+      }
+    }
+    return {
+      mcxKz,
+      mcxCount,
+      ibanKz,
+      ibanCount,
+      usdtTotal,
+      usdtCount,
+      totalCount: filteredDeposits2026.length
+    };
+  }, [filteredDeposits2026]);
+
+  const filteredMatches = useMemo(() => {
+    const pq = matchFilterPlayer.trim().toLowerCase();
+    const minB = matchFilterMinBet.trim() !== '' ? Number(matchFilterMinBet) : null;
+    const maxB = matchFilterMaxBet.trim() !== '' ? Number(matchFilterMaxBet) : null;
+    return allMatches.filter((m) => {
+      if (matchFilterValidity === 'VALID' && m.isInvalid) return false;
+      if (matchFilterValidity === 'INVALID' && !m.isInvalid) return false;
+      if (matchFilterCurrency !== 'ALL' && m.currency !== matchFilterCurrency) return false;
+      const betVal = Number(m.betAmount || 0);
+      if (minB !== null && Number.isFinite(minB) && betVal < minB) return false;
+      if (maxB !== null && Number.isFinite(maxB) && betVal > maxB) return false;
+      const day = extractIsoDate(m.finishedAtIso, m.finishedAt);
+      if (matchFilterStartDate && (!day || day < matchFilterStartDate)) return false;
+      if (matchFilterEndDate && (!day || day > matchFilterEndDate)) return false;
+
+      if (pq) {
+        const matchingPlayer = m.players.find((p) => p.name.toLowerCase().includes(pq));
+        const winnerMatches = (m.winnerName || '').toLowerCase().includes(pq);
+        if (!matchingPlayer && !winnerMatches) return false;
+        if (matchFilterResult === 'WIN') {
+          const isWin =
+            (matchingPlayer &&
+              (m.winnerUserId === matchingPlayer.userId ||
+                (m.winnerColor && m.winnerColor === matchingPlayer.color) ||
+                (matchingPlayer.netResult ?? 0) > 0)) ||
+            winnerMatches;
+          if (!isWin) return false;
+        } else if (matchFilterResult === 'LOSS') {
+          if (!matchingPlayer) return false;
+          const isWin =
+            m.winnerUserId === matchingPlayer.userId ||
+            (m.winnerColor && m.winnerColor === matchingPlayer.color) ||
+            (matchingPlayer.netResult ?? 0) > 0;
+          if (isWin) return false;
+        }
+      } else if (matchFilterResult === 'WIN') {
+        if (!m.winnerName && !m.players.some((p) => (p.netResult ?? 0) > 0)) return false;
+      } else if (matchFilterResult === 'LOSS') {
+        if (!m.players.some((p) => (p.netResult ?? -1) < 0 || m.winnerUserId !== p.userId)) return false;
+      }
+      return true;
+    });
+  }, [
+    allMatches,
+    matchFilterPlayer,
+    matchFilterStartDate,
+    matchFilterEndDate,
+    matchFilterMinBet,
+    matchFilterMaxBet,
+    matchFilterResult,
+    matchFilterCurrency,
+    matchFilterValidity
+  ]);
+
+  const matchTotals = useMemo(() => {
+    let totalWageredKz = 0;
+    let totalWageredUsdt = 0;
+    let totalPrizesKz = 0;
+    let totalPrizesUsdt = 0;
+    let totalCommKz = 0;
+    let totalCommUsdt = 0;
+    for (const m of filteredMatches) {
+      const pot = Number(m.totalPot || m.betAmount * Math.max(1, m.players.length) || 0);
+      const prize = Number(m.prizePool || 0);
+      const comm = m.isDemo ? 0 : Number(m.platformCommission || 0);
+      if (m.currency === 'USDT') {
+        totalWageredUsdt += pot;
+        totalPrizesUsdt += prize;
+        totalCommUsdt += comm;
+      } else {
+        totalWageredKz += pot;
+        totalPrizesKz += prize;
+        totalCommKz += comm;
+      }
+    }
+    return {
+      count: filteredMatches.length,
+      totalWageredKz,
+      totalWageredUsdt,
+      totalPrizesKz,
+      totalPrizesUsdt,
+      totalCommKz,
+      totalCommUsdt
+    };
+  }, [filteredMatches]);
+
+  const playerMatchSummaries = useMemo(() => {
+    const pq = matchFilterPlayer.trim().toLowerCase();
+    const map = new Map<
+      string,
+      {
+        key: string;
+        userId: string;
+        name: string;
+        isBot: boolean;
+        matches: number;
+        wins: number;
+        losses: number;
+        wageredKz: number;
+        wonKz: number;
+        lostKz: number;
+        netKz: number;
+        wageredUsdt: number;
+        wonUsdt: number;
+        lostUsdt: number;
+        netUsdt: number;
+      }
+    >();
+
+    for (const m of filteredMatches) {
+      if (matchFilterValidity !== 'INVALID' && m.isInvalid) continue;
+      for (const p of m.players) {
+        if (pq && !p.name.toLowerCase().includes(pq)) continue;
+        const stake = Number(p.betAmount ?? m.betAmount ?? 0);
+        const isWinner =
+          m.winnerUserId
+            ? m.winnerUserId === p.userId
+            : Boolean(m.winnerColor && m.winnerColor === p.color);
+        const payout =
+          p.payout !== undefined
+            ? Number(p.payout)
+            : isWinner
+            ? Number(m.prizePool || 0)
+            : 0;
+        const net = p.netResult !== undefined ? Number(p.netResult) : payout - stake;
+
+        const key = p.userId || p.name;
+        const entry = map.get(key) || {
+          key,
+          userId: p.userId,
+          name: p.name,
+          isBot: Boolean(p.isBot),
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          wageredKz: 0,
+          wonKz: 0,
+          lostKz: 0,
+          netKz: 0,
+          wageredUsdt: 0,
+          wonUsdt: 0,
+          lostUsdt: 0,
+          netUsdt: 0
+        };
+
+        entry.matches += 1;
+        if (net > 0 || (isWinner && m.gameType !== 'palanca_jet')) {
+          entry.wins += 1;
+        } else {
+          entry.losses += 1;
+        }
+
+        if (m.currency === 'USDT') {
+          entry.wageredUsdt += stake;
+          if (net >= 0) entry.wonUsdt += net;
+          else entry.lostUsdt += Math.abs(net);
+          entry.netUsdt += net;
+        } else {
+          entry.wageredKz += stake;
+          if (net >= 0) entry.wonKz += net;
+          else entry.lostKz += Math.abs(net);
+          entry.netKz += net;
+        }
+        map.set(key, entry);
+      }
+    }
+
+    return Array.from(map.values())
+      .filter((row) => {
+        if (matchFilterResult === 'WIN') return row.wins > 0;
+        if (matchFilterResult === 'LOSS') return row.losses > 0;
+        return true;
+      })
+      .sort((a, b) => b.matches - a.matches || b.netKz - a.netKz);
+  }, [filteredMatches, matchFilterPlayer, matchFilterResult]);
 
   const grantedBonuses = useMemo(
     () => allTransactions.filter((t) => t.type === 'bonus'),
@@ -558,10 +896,12 @@ export const AdminPanel: React.FC = () => {
           { id: 'kpis', label: 'A. Dashboard Geral', icon: TrendingUp },
           { id: 'players', label: `B. Gestão Jogadores (${totalUsers})`, icon: Users },
           { id: 'finances', label: `C. Validações (${pendingDeposits.length + pendingWithdrawals.length})`, icon: DollarSign },
+          { id: 'deposits2026', label: `📅 Depósitos 2026 (${deposits2026Source.length})`, icon: Calendar },
           { id: 'bonus', label: `🎁 Conceder Bónus (${grantedBonuses.length})`, icon: Gift },
           { id: 'sms', label: `💬 SMS & Prémios${unreadAdminSmsCount > 0 ? ` (${unreadAdminSmsCount})` : ''}`, icon: MessageSquareText },
           { id: 'treasury', label: 'D. Tesouraria (Banca N)', icon: FileText },
           { id: 'rooms', label: `E. Mesas & Bots (${rooms.length})`, icon: Swords },
+          { id: 'matches', label: `🏆 Histórico de Partidas (${allMatches.length})`, icon: History },
           { id: 'support', label: `F. Mensagens Suporte (${allTickets.length})`, icon: MessageSquare },
           { id: 'payments', label: 'G. Formas de Pagamento (IBAN/MCX)', icon: CreditCard },
           { id: 'rules', label: 'H. Taxas & Tabuleiros', icon: Percent },
@@ -862,12 +1202,13 @@ export const AdminPanel: React.FC = () => {
 
       {/* B. GESTÃO DE JOGADORES */}
       {adminTab === 'players' && (
+        <div className="space-y-6">
         <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-base font-bold text-white">Base de Jogadores Cadastrados ({allPlayers.length})</h3>
               <p className="text-xs text-neutral-400 mt-0.5">
-                Exclusivo Administrador: defina o Bot (Médio / Difícil) para cada utilizador mesmo antes de iniciar sessão ou começar uma partida.
+                Exclusivo Administrador: atribua manualmente a Categoria de cada jogador (sem promoção automática por vitórias) e defina o Bot (Médio / Difícil).
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -952,12 +1293,46 @@ export const AdminPanel: React.FC = () => {
                           )}
                         </td>
                         <td className="p-3 font-mono text-neutral-300">{player.phone}</td>
-                        <td className="p-3 font-semibold text-yellow-400">{player.category}</td>
+                        <td className="p-3">
+                          <select
+                            aria-label={`Categoria de ${player.name}`}
+                            disabled={busyActionId === `cat_${player.id}`}
+                            value={player.category}
+                            onChange={async (e) => {
+                              const nextCat = e.target.value as PlayerCategory;
+                              if (nextCat === player.category) return;
+                              setAdminActionError(null);
+                              setBusyActionId(`cat_${player.id}`);
+                              const res = await adminSetUserCategory(player.id, nextCat);
+                              setBusyActionId(null);
+                              if (!res.ok) {
+                                setAdminActionError(res.error || 'Erro ao alterar categoria do jogador.');
+                              }
+                            }}
+                            className="bg-neutral-950 border border-yellow-500/40 rounded-lg px-2 py-1 text-xs font-bold text-yellow-400 focus:outline-none focus:border-yellow-400 disabled:opacity-50 cursor-pointer"
+                          >
+                            {ALL_PLAYER_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat} className="bg-neutral-900 text-white">
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
                         <td className="p-3 tabular-nums font-bold text-white">
                           <span>{player.kzBalance.toLocaleString('pt-AO')} Kz</span>
                         </td>
                         <td className="p-3 tabular-nums font-bold text-emerald-400">{player.usdtBalance} USDT</td>
-                        <td className="p-3 text-neutral-300">{player.matchesPlayed} / {player.wins}</td>
+                        <td className="p-3 text-neutral-300">
+                          <div>{player.matchesPlayed} / {player.wins}</div>
+                          <div className="text-[10px] text-emerald-400 font-semibold">
+                            {Number(player.totalEarnedKz ?? 0).toLocaleString('pt-AO')} Kz válidos
+                          </div>
+                          {player.originalEarnedKz !== null && player.originalEarnedKz !== undefined && (
+                            <div className="text-[9px] text-neutral-500">
+                              Orig: {player.originalEarnedKz.toLocaleString('pt-AO')} Kz ({player.originalWins ?? player.wins}V)
+                            </div>
+                          )}
+                        </td>
                         <td className="p-3">
                           <div className="inline-flex items-center gap-1 bg-neutral-950 p-1 rounded-lg border border-neutral-800">
                             <button
@@ -1010,7 +1385,36 @@ export const AdminPanel: React.FC = () => {
                           )}
                         </td>
                         <td className="p-3">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setThemesModalPlayerId(player.id);
+                                setThemesFeedback(null);
+                              }}
+                              className="px-2.5 py-1 rounded text-[11px] font-bold bg-purple-600/20 hover:bg-purple-600/35 text-purple-200 border border-purple-500/50 flex items-center gap-1"
+                              title="Desbloquear tabuleiros premium gratuitamente para este jogador"
+                            >
+                              <Palette className="w-3 h-3" />
+                              Tabuleiros ({Math.max(0, (player.unlockedThemes?.length || 1) - 1)})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAdjustTargetPlayer(player);
+                                setAdjustNewEarnedKz(Number(player.totalEarnedKz ?? 0));
+                                setAdjustAlsoBalance(true);
+                                setAdjustNewBalanceKz(Number(player.kzBalance ?? 0));
+                                setAdjustNewWins(String(player.wins));
+                                setAdjustReason('Uso abusivo do botão Recomeçar');
+                                setAdjustFeedback(null);
+                              }}
+                              className="px-2.5 py-1 rounded text-[11px] font-bold bg-amber-600/20 hover:bg-amber-600/35 text-amber-200 border border-amber-500/50 flex items-center gap-1"
+                              title="Ajustar total de ganhos válidos do jogador"
+                            >
+                              <TrendingUp className="w-3 h-3" />
+                              Ajustar Ganhos
+                            </button>
                             <button
                               type="button"
                               onClick={() => openWithdrawAccessModal(player)}
@@ -1021,8 +1425,8 @@ export const AdminPanel: React.FC = () => {
                               }`}
                               title={
                                 player.withdrawEnabled
-                                  ? 'Botão de Saque ativo para este jogador (clique para gerir)'
-                                  : 'Enviar botão de Saque para este jogador'
+                                  ? 'Botão de Saque ativo (24h) para este jogador (clique para gerir)'
+                                  : 'Enviar botão de Saque (24h) para este jogador'
                               }
                             >
                               <Banknote className="w-3 h-3" />
@@ -1071,6 +1475,59 @@ export const AdminPanel: React.FC = () => {
               </tbody>
             </table>
           </div>
+        </div>
+
+        {/* Histórico de Alterações de Categoria */}
+        <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-neutral-800 pb-3">
+            <div>
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-yellow-400" />
+                Histórico de Alterações de Categoria ({categoryHistoryList.length})
+              </h3>
+              <p className="text-xs text-neutral-400 mt-0.5">
+                Registo permanente de todas as alterações manuais de categoria efetuadas pela administração.
+              </p>
+            </div>
+          </div>
+
+          {categoryHistoryList.length === 0 ? (
+            <p className="text-xs text-neutral-500 py-4 text-center">
+              Ainda não foram registadas alterações manuais de categoria.
+            </p>
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-neutral-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                  <tr>
+                    <th className="p-3">Data / Hora</th>
+                    <th className="p-3">Jogador</th>
+                    <th className="p-3">Categoria Anterior → Nova</th>
+                    <th className="p-3">Alterado Por</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-800/80">
+                  {categoryHistoryList.map((log) => (
+                    <tr key={log.id} className="hover:bg-neutral-950/50">
+                      <td className="p-3 text-neutral-400 whitespace-nowrap">{log.changedAt}</td>
+                      <td className="p-3 font-bold text-white">{log.userName}</td>
+                      <td className="p-3">
+                        <span className="px-2 py-0.5 rounded bg-neutral-800 text-neutral-300 font-semibold">
+                          {log.fromCategory}
+                        </span>
+                        <span className="mx-2 text-neutral-500">→</span>
+                        <span className="px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 font-bold">
+                          {log.toCategory}
+                        </span>
+                      </td>
+                      <td className="p-3 text-emerald-300 font-semibold">{log.changedBy}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
         </div>
       )}
 
@@ -1372,6 +1829,236 @@ export const AdminPanel: React.FC = () => {
               </div>
             );
           })()}
+        </div>
+      )}
+
+      {/* C.1 REGISTO COMPLETO DE DEPÓSITOS 2026 */}
+      {adminTab === 'deposits2026' && (
+        <div className="space-y-6">
+          <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-neutral-800 pb-4">
+              <div>
+                <span className="text-[10px] uppercase font-black tracking-widest text-emerald-400 block">
+                  Arquivo Permanente · Ano 2026 (Sem Limite / Sem Eliminação)
+                </span>
+                <h2 className="text-xl font-black text-white flex items-center gap-2 mt-0.5">
+                  <Calendar className="w-5 h-5 text-yellow-400" />
+                  Registo Completo de Depósitos 2026
+                </h2>
+                <p className="text-xs text-neutral-400 mt-1">
+                  Todos os depósitos validados de 2026 (Multicaixa Express, Transferência IBAN e Crypto/USDT) guardados permanentemente com comprovativos.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="text-xs bg-neutral-800 hover:bg-neutral-700 text-neutral-200 px-3 py-2 rounded-lg flex items-center gap-1.5 font-bold shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Exportar CSV
+              </button>
+            </div>
+
+            {/* Filters */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 p-4 rounded-xl bg-neutral-950 border border-neutral-800">
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Jogador
+                </label>
+                <input
+                  type="text"
+                  value={dep2026Player}
+                  onChange={(e) => setDep2026Player(e.target.value)}
+                  placeholder="Nome do jogador..."
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Referência
+                </label>
+                <input
+                  type="text"
+                  value={dep2026Reference}
+                  onChange={(e) => setDep2026Reference(e.target.value)}
+                  placeholder="Ex: MCX-..., IBAN..."
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Método
+                </label>
+                <select
+                  value={dep2026Method}
+                  onChange={(e) => setDep2026Method(e.target.value as typeof dep2026Method)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                >
+                  <option value="ALL">Todos os Métodos</option>
+                  <option value="MULTICAIXA_EXPRESS">Multicaixa Express</option>
+                  <option value="IBAN">Transferência IBAN</option>
+                  <option value="CRYPTO">Crypto / USDT</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Data Inicial (ou Dia)
+                </label>
+                <input
+                  type="date"
+                  value={dep2026StartDate}
+                  onChange={(e) => setDep2026StartDate(e.target.value)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Data Final
+                </label>
+                <input
+                  type="date"
+                  value={dep2026EndDate}
+                  onChange={(e) => setDep2026EndDate(e.target.value)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div className="flex flex-col justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const today = new Date().toISOString().slice(0, 10);
+                    setDep2026StartDate(today);
+                    setDep2026EndDate(today);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-[11px] font-bold text-yellow-300"
+                >
+                  Dia Específico: Hoje
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDep2026Player('');
+                    setDep2026Reference('');
+                    setDep2026Method('ALL');
+                    setDep2026StartDate('');
+                    setDep2026EndDate('');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-[10px] font-bold text-neutral-300"
+                >
+                  Limpar Filtros
+                </button>
+              </div>
+            </div>
+
+            {/* Filtered Totals Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-4 rounded-xl bg-neutral-950 border border-emerald-500/30 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                  Total Multicaixa Express (Filtro)
+                </span>
+                <span className="text-xl font-black text-emerald-400 tabular-nums block">
+                  {deposits2026Totals.mcxKz.toLocaleString('pt-AO')} Kz
+                </span>
+                <span className="text-[10px] text-neutral-500 block">
+                  {deposits2026Totals.mcxCount} depósito(s)
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-yellow-500/30 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                  Total Transferência IBAN (Filtro)
+                </span>
+                <span className="text-xl font-black text-yellow-400 tabular-nums block">
+                  {deposits2026Totals.ibanKz.toLocaleString('pt-AO')} Kz
+                </span>
+                <span className="text-[10px] text-neutral-500 block">
+                  {deposits2026Totals.ibanCount} depósito(s)
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-cyan-500/30 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                  Total Crypto / USDT (Filtro)
+                </span>
+                <span className="text-xl font-black text-cyan-300 tabular-nums block">
+                  {deposits2026Totals.usdtTotal.toLocaleString('pt-AO')} USDT
+                </span>
+                <span className="text-[10px] text-neutral-500 block">
+                  {deposits2026Totals.usdtCount} depósito(s)
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider block">
+                  Nº de Depósitos (Filtro)
+                </span>
+                <span className="text-xl font-black text-white tabular-nums block">
+                  {deposits2026Totals.totalCount.toLocaleString('pt-AO')}
+                </span>
+                <span className="text-[10px] text-emerald-400 block">
+                  Registos permanentes 2026
+                </span>
+              </div>
+            </div>
+
+            {/* Deposits Table */}
+            {filteredDeposits2026.length === 0 ? (
+              <p className="text-xs text-neutral-500 py-8 text-center">
+                Nenhum depósito validado de 2026 encontrado para os filtros aplicados.
+              </p>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-neutral-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                    <tr>
+                      <th className="p-3">Data / Hora</th>
+                      <th className="p-3">Jogador</th>
+                      <th className="p-3">Método</th>
+                      <th className="p-3">Referência</th>
+                      <th className="p-3">Valor Creditado</th>
+                      <th className="p-3">Anexo / Comprovativo</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-800/80">
+                    {filteredDeposits2026.map((tx) => (
+                      <tr key={tx.id} className="hover:bg-neutral-950/60">
+                        <td className="p-3 text-neutral-400 whitespace-nowrap">{tx.createdAt}</td>
+                        <td className="p-3 font-bold text-white">{tx.userName}</td>
+                        <td className="p-3">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-neutral-800 text-neutral-200">
+                            {tx.method}
+                          </span>
+                        </td>
+                        <td className="p-3 font-mono text-yellow-400">{tx.reference}</td>
+                        <td className="p-3 font-mono font-black text-emerald-400 tabular-nums whitespace-nowrap">
+                          +{tx.amount.toLocaleString('pt-AO')} {tx.currency}
+                        </td>
+                        <td className="p-3">
+                          {tx.proofUrl ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedProofTx(tx)}
+                              className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-yellow-400 font-bold rounded-lg flex items-center gap-1 text-[11px]"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Ver Ficheiro
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-neutral-500 italic">Sem ficheiro</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1866,11 +2553,18 @@ export const AdminPanel: React.FC = () => {
           </div>
 
           <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <Trophy className="w-4 h-4 text-yellow-400" />
-                Histórico de Partidas Guardadas ({allMatches.length})
+                Histórico Rápido de Partidas ({allMatches.length})
               </h3>
+              <button
+                type="button"
+                onClick={() => setAdminTab('matches')}
+                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold"
+              >
+                Abrir Histórico Completo &amp; Visão por Jogador →
+              </button>
             </div>
 
             {allMatches.length === 0 ? (
@@ -1889,7 +2583,7 @@ export const AdminPanel: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-800">
-                    {allMatches.map((m) => (
+                    {allMatches.slice(0, 25).map((m) => (
                       <tr key={m.id} className="hover:bg-neutral-800/40">
                         <td className="p-3">
                           <span className="font-bold text-white block">{m.roomName}</span>
@@ -1916,6 +2610,513 @@ export const AdminPanel: React.FC = () => {
                 </table>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* E.2 HISTÓRICO COMPLETO DE PARTIDAS, APOSTAS, PRÉMIOS, GANHOS E PERDAS */}
+      {adminTab === 'matches' && (
+        <div className="space-y-6">
+          <div className="rounded-2xl p-6 bg-neutral-900 border border-neutral-800 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-neutral-800 pb-4">
+              <div>
+                <span className="text-[10px] uppercase font-black tracking-widest text-yellow-400 block">
+                  Auditoria Financeira de Apostas &amp; Mesas
+                </span>
+                <h2 className="text-xl font-black text-white flex items-center gap-2 mt-0.5">
+                  <History className="w-5 h-5 text-yellow-400" />
+                  Histórico de Partidas · Apostas, Prémios, Ganhos e Perdas
+                </h2>
+                <p className="text-xs text-neutral-400 mt-1">
+                  Consulte todas as partidas realizadas com aposta por jogador, prémio pago, comissão, vencedor e saldo líquido por jogador.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-neutral-950 border border-neutral-800 rounded-xl shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMatchSubView('matches')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-black transition-all ${
+                    matchSubView === 'matches'
+                      ? 'bg-red-600 text-white'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Todas as Partidas ({filteredMatches.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchSubView('players')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-black transition-all ${
+                    matchSubView === 'players'
+                      ? 'bg-yellow-500 text-black'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  Visão por Jogador ({playerMatchSummaries.length})
+                </button>
+              </div>
+            </div>
+
+            {/* Filters Bar */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3 p-4 rounded-xl bg-neutral-950 border border-neutral-800">
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Jogador
+                </label>
+                <input
+                  type="text"
+                  value={matchFilterPlayer}
+                  onChange={(e) => setMatchFilterPlayer(e.target.value)}
+                  placeholder="Nome do jogador..."
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Data Inicial
+                </label>
+                <input
+                  type="date"
+                  value={matchFilterStartDate}
+                  onChange={(e) => setMatchFilterStartDate(e.target.value)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Data Final
+                </label>
+                <input
+                  type="date"
+                  value={matchFilterEndDate}
+                  onChange={(e) => setMatchFilterEndDate(e.target.value)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Valor Mín.
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={matchFilterMinBet}
+                  onChange={(e) => setMatchFilterMinBet(e.target.value)}
+                  placeholder="Ex: 300"
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Valor Máx.
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={matchFilterMaxBet}
+                  onChange={(e) => setMatchFilterMaxBet(e.target.value)}
+                  placeholder="Ex: 50000"
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-yellow-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Resultado
+                </label>
+                <select
+                  value={matchFilterResult}
+                  onChange={(e) => setMatchFilterResult(e.target.value as typeof matchFilterResult)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                >
+                  <option value="ALL">Todos</option>
+                  <option value="WIN">Ganhou</option>
+                  <option value="LOSS">Perdeu</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Validade
+                </label>
+                <select
+                  value={matchFilterValidity}
+                  onChange={(e) => setMatchFilterValidity(e.target.value as typeof matchFilterValidity)}
+                  className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                >
+                  <option value="ALL">Todas</option>
+                  <option value="VALID">Apenas Válidas</option>
+                  <option value="INVALID">Partidas Inválidas</option>
+                </select>
+              </div>
+
+              <div className="flex flex-col justify-between gap-1">
+                <div>
+                  <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                    Moeda
+                  </label>
+                  <select
+                    value={matchFilterCurrency}
+                    onChange={(e) => setMatchFilterCurrency(e.target.value as typeof matchFilterCurrency)}
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:border-yellow-500"
+                  >
+                    <option value="ALL">Todas</option>
+                    <option value="KZ">KZ</option>
+                    <option value="USDT">USDT</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMatchFilterPlayer('');
+                    setMatchFilterStartDate('');
+                    setMatchFilterEndDate('');
+                    setMatchFilterMinBet('');
+                    setMatchFilterMaxBet('');
+                    setMatchFilterResult('ALL');
+                    setMatchFilterCurrency('ALL');
+                    setMatchFilterValidity('ALL');
+                  }}
+                  className="text-[10px] font-bold text-neutral-400 hover:text-white underline text-right"
+                >
+                  Limpar filtros
+                </button>
+              </div>
+            </div>
+
+            {/* Dynamic Filter Totals Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase block">
+                  Partidas no Filtro
+                </span>
+                <span className="text-xl font-black text-white tabular-nums block">
+                  {matchTotals.count.toLocaleString('pt-AO')}
+                </span>
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase block">
+                  Total Apostado (Filtro)
+                </span>
+                <span className="text-lg font-black text-amber-400 tabular-nums block">
+                  {matchTotals.totalWageredKz.toLocaleString('pt-AO')} Kz
+                </span>
+                {matchTotals.totalWageredUsdt > 0 && (
+                  <span className="text-xs font-bold text-cyan-300 block">
+                    + {matchTotals.totalWageredUsdt.toLocaleString('pt-AO')} USDT
+                  </span>
+                )}
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-emerald-500/30 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase block">
+                  Prémios Pagos (Filtro)
+                </span>
+                <span className="text-lg font-black text-emerald-400 tabular-nums block">
+                  {matchTotals.totalPrizesKz.toLocaleString('pt-AO')} Kz
+                </span>
+                {matchTotals.totalPrizesUsdt > 0 && (
+                  <span className="text-xs font-bold text-emerald-300 block">
+                    + {matchTotals.totalPrizesUsdt.toLocaleString('pt-AO')} USDT
+                  </span>
+                )}
+              </div>
+
+              <div className="p-4 rounded-xl bg-neutral-950 border border-yellow-500/30 space-y-1">
+                <span className="text-[10px] font-bold text-neutral-400 uppercase block">
+                  Comissão Plataforma (Filtro)
+                </span>
+                <span className="text-lg font-black text-yellow-400 tabular-nums block">
+                  {matchTotals.totalCommKz.toLocaleString('pt-AO')} Kz
+                </span>
+                {matchTotals.totalCommUsdt > 0 && (
+                  <span className="text-xs font-bold text-yellow-300 block">
+                    + {matchTotals.totalCommUsdt.toLocaleString('pt-AO')} USDT
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Sub-view 1: Todas as Partidas */}
+            {matchSubView === 'matches' && (
+              filteredMatches.length === 0 ? (
+                <p className="text-xs text-neutral-500 py-8 text-center">
+                  Nenhuma partida corresponde aos filtros selecionados.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-neutral-800">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="p-3">ID da Mesa</th>
+                        <th className="p-3">Data / Hora</th>
+                        <th className="p-3">Jogadores &amp; Aposta Individual</th>
+                        <th className="p-3">Prémio Pago</th>
+                        <th className="p-3">Comissão</th>
+                        <th className="p-3">Vencedor</th>
+                        <th className="p-3">Ganho / Perda Líquido</th>
+                        <th className="p-3">Estado / Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-800/80">
+                      {filteredMatches.map((m) => (
+                        <tr key={m.id} className={`hover:bg-neutral-950/60 align-top ${m.isInvalid ? 'bg-red-950/15' : ''}`}>
+                          <td className="p-3 whitespace-nowrap">
+                            <span className="font-mono font-black text-yellow-400 block">
+                              {m.roomCode || m.roomId}
+                            </span>
+                            <span className="text-[10px] text-neutral-400 block">{m.roomName}</span>
+                            <div className="flex flex-wrap items-center gap-1 mt-1">
+                              <span className={`inline-block px-1.5 py-0.5 rounded text-[9px] font-bold ${m.isDemo ? 'bg-sky-950 text-sky-300' : 'bg-amber-950 text-amber-300'}`}>
+                                {m.isDemo ? 'DEMO' : 'REAL'} · {m.gameType === 'palanca_jet' ? 'Palanca Jet' : 'Ludo'}
+                              </span>
+                              {m.matchOutcome && m.matchOutcome !== 'normal' && (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-950 text-amber-200 border border-amber-500/40">
+                                  {m.matchOutcome === 'forfeit_restart' ? 'Desistência (Recomeçar)' : 'Desistência (Saída)'}
+                                </span>
+                              )}
+                              {m.isInvalid && (
+                                <span className="inline-block px-1.5 py-0.5 rounded text-[9px] font-black bg-red-950 text-red-300 border border-red-500/60">
+                                  Partida inválida
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="p-3 text-neutral-400 whitespace-nowrap">{m.finishedAt}</td>
+                          <td className="p-3">
+                            <div className="space-y-1">
+                              {m.players.map((p, idx) => {
+                                const stake = Number(p.betAmount ?? m.betAmount ?? 0);
+                                return (
+                                  <div key={`${m.id}_${p.userId}_${idx}`} className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="flex items-center gap-1.5 text-white font-semibold">
+                                      <span
+                                        className="w-2 h-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: COLOR_HEX[p.color]?.bg || '#888' }}
+                                      />
+                                      <span>{p.name}</span>
+                                      {p.isBot && <span className="text-[9px] text-blue-300">(Bot)</span>}
+                                    </span>
+                                    <span className="font-mono text-neutral-300">
+                                      {stake.toLocaleString('pt-AO')} {m.currency}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </td>
+                          <td className="p-3 tabular-nums font-bold text-emerald-400 whitespace-nowrap">
+                            {m.prizePool.toLocaleString('pt-AO')} {m.currency}
+                          </td>
+                          <td className="p-3 tabular-nums font-bold text-yellow-400 whitespace-nowrap">
+                            {m.isDemo ? '0' : m.platformCommission.toLocaleString('pt-AO')} {m.currency}
+                          </td>
+                          <td className="p-3 font-bold text-emerald-300 whitespace-nowrap">
+                            {m.winnerName || (m.gameType === 'palanca_jet' ? 'Banca N' : '—')}
+                          </td>
+                          <td className="p-3">
+                            <div className="space-y-1">
+                              {m.players.map((p, idx) => {
+                                const stake = Number(p.betAmount ?? m.betAmount ?? 0);
+                                const isWinner =
+                                  m.winnerUserId
+                                    ? m.winnerUserId === p.userId
+                                    : Boolean(m.winnerColor && m.winnerColor === p.color);
+                                const payout =
+                                  p.payout !== undefined
+                                    ? Number(p.payout)
+                                    : isWinner
+                                    ? Number(m.prizePool || 0)
+                                    : 0;
+                                const net = p.netResult !== undefined ? Number(p.netResult) : payout - stake;
+                                return (
+                                  <div key={`${m.id}_net_${p.userId}_${idx}`} className="flex items-center justify-between gap-3 text-[11px] whitespace-nowrap">
+                                    <span className="text-neutral-300 truncate max-w-[110px]">{p.name.split(' ')[0]}:</span>
+                                    <span className={`font-mono font-black tabular-nums ${net >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                      {net >= 0 ? `+${net.toLocaleString('pt-AO')}` : `−${Math.abs(net).toLocaleString('pt-AO')}`} {m.currency}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            <div className="space-y-1.5">
+                              {m.isInvalid && m.invalidationReason && (
+                                <p className="text-[10px] text-red-300 max-w-[160px] whitespace-normal">
+                                  {m.invalidationReason}
+                                </p>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyActionId === `inv_${m.id}`}
+                                onClick={async () => {
+                                  setAdminActionError(null);
+                                  setBusyActionId(`inv_${m.id}`);
+                                  const res = await adminSetMatchInvalidity({
+                                    matchId: m.id,
+                                    isInvalid: !m.isInvalid,
+                                    reason: !m.isInvalid ? 'Uso abusivo do botão Recomeçar' : 'Revalidada pela administração'
+                                  });
+                                  setBusyActionId(null);
+                                  if (!res.ok) setAdminActionError(res.error || 'Erro ao atualizar partida.');
+                                }}
+                                className={`px-2.5 py-1 rounded text-[10px] font-bold border disabled:opacity-50 ${
+                                  m.isInvalid
+                                    ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300 hover:bg-emerald-900'
+                                    : 'bg-red-950/70 border-red-500/50 text-red-300 hover:bg-red-900'
+                                }`}
+                              >
+                                {m.isInvalid ? 'Revalidar' : 'Marcar Inválida'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            )}
+
+            {/* Sub-view 2: Visão por Jogador */}
+            {matchSubView === 'players' && (
+              playerMatchSummaries.length === 0 ? (
+                <p className="text-xs text-neutral-500 py-8 text-center">
+                  Nenhum dado de jogador encontrado para os filtros aplicados.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-neutral-800">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-neutral-950 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="p-3">Jogador</th>
+                        <th className="p-3">Partidas</th>
+                        <th className="p-3">Vitórias / Derrotas</th>
+                        <th className="p-3">Total Apostado</th>
+                        <th className="p-3">Total Ganho</th>
+                        <th className="p-3">Total Perdido</th>
+                        <th className="p-3">Saldo Líquido</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-800/80">
+                      {playerMatchSummaries.map((row) => (
+                        <tr key={row.key} className="hover:bg-neutral-950/60">
+                          <td className="p-3 font-bold text-white">
+                            {row.name}
+                            {row.isBot && (
+                              <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-700/50">
+                                BOT
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 tabular-nums font-bold text-neutral-200">{row.matches}</td>
+                          <td className="p-3 tabular-nums">
+                            <span className="text-emerald-400 font-bold">{row.wins}V</span>
+                            <span className="text-neutral-500 mx-1">/</span>
+                            <span className="text-red-400 font-bold">{row.losses}D</span>
+                          </td>
+                          <td className="p-3 font-mono tabular-nums text-neutral-200 whitespace-nowrap">
+                            <div>{row.wageredKz.toLocaleString('pt-AO')} Kz</div>
+                            {row.wageredUsdt > 0 && (
+                              <div className="text-[10px] text-cyan-300">{row.wageredUsdt.toLocaleString('pt-AO')} USDT</div>
+                            )}
+                          </td>
+                          <td className="p-3 font-mono font-bold tabular-nums text-emerald-400 whitespace-nowrap">
+                            <div>+{row.wonKz.toLocaleString('pt-AO')} Kz</div>
+                            {row.wonUsdt > 0 && (
+                              <div className="text-[10px]">+{row.wonUsdt.toLocaleString('pt-AO')} USDT</div>
+                            )}
+                          </td>
+                          <td className="p-3 font-mono font-bold tabular-nums text-red-400 whitespace-nowrap">
+                            <div>−{row.lostKz.toLocaleString('pt-AO')} Kz</div>
+                            {row.lostUsdt > 0 && (
+                              <div className="text-[10px]">−{row.lostUsdt.toLocaleString('pt-AO')} USDT</div>
+                            )}
+                          </td>
+                          <td className="p-3 font-mono font-black tabular-nums whitespace-nowrap">
+                            <div className={row.netKz >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                              {row.netKz >= 0 ? `+${row.netKz.toLocaleString('pt-AO')}` : `−${Math.abs(row.netKz).toLocaleString('pt-AO')}`} Kz
+                            </div>
+                            {row.netUsdt !== 0 && (
+                              <div className={`text-[10px] ${row.netUsdt >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
+                                {row.netUsdt >= 0 ? `+${row.netUsdt.toLocaleString('pt-AO')}` : `−${Math.abs(row.netUsdt).toLocaleString('pt-AO')}`} USDT
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            )}
+
+            {/* Auditoria de Ajustes de Ganhos & Invalidações */}
+            <div className="rounded-xl p-4 bg-neutral-950 border border-neutral-800 space-y-3 mt-4">
+              <h4 className="text-sm font-black text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-400" />
+                Auditoria de Ajustes de Ganhos Válidos ({earningsAdjustmentsList.length})
+              </h4>
+              {earningsAdjustmentsList.length === 0 ? (
+                <p className="text-xs text-neutral-500">Nenhum ajuste registado até ao momento.</p>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-neutral-800">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-neutral-900 text-neutral-400 border-b border-neutral-800 uppercase text-[10px]">
+                      <tr>
+                        <th className="p-2.5">Data / Hora</th>
+                        <th className="p-2.5">Jogador</th>
+                        <th className="p-2.5">Original → Anterior → Novo Válido</th>
+                        <th className="p-2.5">Saldo Real (Kz)</th>
+                        <th className="p-2.5">Vitórias</th>
+                        <th className="p-2.5">Motivo</th>
+                        <th className="p-2.5">Admin</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-800/80">
+                      {earningsAdjustmentsList.map((adj) => (
+                        <tr key={adj.id}>
+                          <td className="p-2.5 text-neutral-400 whitespace-nowrap">{adj.createdAt}</td>
+                          <td className="p-2.5 font-bold text-white">{adj.userName}</td>
+                          <td className="p-2.5 font-mono text-[11px]">
+                            <span className="text-neutral-400">{adj.originalEarnedKz.toLocaleString('pt-AO')} Kz</span>
+                            <span className="mx-1 text-neutral-600">→</span>
+                            <span className="text-amber-300">{adj.previousEarnedKz.toLocaleString('pt-AO')} Kz</span>
+                            <span className="mx-1 text-neutral-600">→</span>
+                            <span className="text-emerald-400 font-black">{adj.newEarnedKz.toLocaleString('pt-AO')} Kz</span>
+                          </td>
+                          <td className="p-2.5 font-mono text-[11px]">
+                            {adj.newBalanceKz !== null && adj.newBalanceKz !== undefined ? (
+                              <span>
+                                <span className="text-neutral-400">
+                                  {Number(adj.previousBalanceKz ?? 0).toLocaleString('pt-AO')} Kz
+                                </span>
+                                <span className="mx-1 text-neutral-600">→</span>
+                                <span className="text-cyan-300 font-black">
+                                  {Number(adj.newBalanceKz).toLocaleString('pt-AO')} Kz
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="text-neutral-600">—</span>
+                            )}
+                          </td>
+                          <td className="p-2.5 font-mono">{adj.previousWins} → {adj.newWins}</td>
+                          <td className="p-2.5 text-neutral-300">{adj.reason}</td>
+                          <td className="p-2.5 text-emerald-300 font-semibold">{adj.adjustedBy}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -3460,58 +4661,88 @@ export const AdminPanel: React.FC = () => {
       )}
 
       {/* PROOF VIEW MODAL */}
-      {selectedProofTx && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
-              <h3 className="text-base font-bold text-white">Comprovativo de Depósito</h3>
-              <button
-                onClick={() => setSelectedProofTx(null)}
-                className="text-neutral-400 hover:text-white font-bold text-sm"
-              >
-                ✕
-              </button>
-            </div>
+      {selectedProofTx && (() => {
+        const { safeUrl, isPdf } = sanitizeAttachmentUrl(selectedProofTx.proofUrl);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="max-w-lg w-full bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+                <h3 className="text-base font-bold text-white">Anexo / Comprovativo de Depósito</h3>
+                <button
+                  onClick={() => setSelectedProofTx(null)}
+                  className="text-neutral-400 hover:text-white font-bold text-sm"
+                >
+                  ✕
+                </button>
+              </div>
 
-            <div className="rounded-xl overflow-hidden border border-neutral-700 max-h-72">
-              <img
-                src={selectedProofTx.proofUrl}
-                alt="Comprovativo"
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            </div>
+              <div className="rounded-xl overflow-hidden border border-neutral-700 bg-neutral-950 max-h-80 flex items-center justify-center">
+                {!safeUrl ? (
+                  <p className="text-xs text-neutral-400 p-6 text-center">
+                    Ficheiro indisponível ou formato não suportado.
+                  </p>
+                ) : isPdf ? (
+                  <iframe
+                    src={safeUrl}
+                    title="Comprovativo PDF"
+                    className="w-full h-72 border-0"
+                  />
+                ) : (
+                  <img
+                    src={safeUrl}
+                    alt="Comprovativo"
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-80 object-contain"
+                  />
+                )}
+              </div>
 
-            <div className="text-xs space-y-1 bg-neutral-950 p-3 rounded-xl border border-neutral-800">
-              <p><b>Jogador:</b> {selectedProofTx.userName}</p>
-              <p><b>Valor:</b> {selectedProofTx.amount.toLocaleString('pt-AO')} {selectedProofTx.currency}</p>
-              <p><b>Referência:</b> {selectedProofTx.reference}</p>
-            </div>
+              <div className="text-xs space-y-1 bg-neutral-950 p-3 rounded-xl border border-neutral-800">
+                <p><b>Jogador:</b> {selectedProofTx.userName}</p>
+                <p><b>Método:</b> {selectedProofTx.method} · <b>Data:</b> {selectedProofTx.createdAt}</p>
+                <p><b>Valor:</b> {selectedProofTx.amount.toLocaleString('pt-AO')} {selectedProofTx.currency}</p>
+                <p><b>Referência:</b> {selectedProofTx.reference}</p>
+              </div>
 
-            <div className="flex gap-2">
-              <button
-                onClick={async () => {
-                  const res = await adminApproveDeposit(selectedProofTx.id);
-                  if (!res.ok) {
-                    setAdminActionError(res.error || 'Erro ao aprovar comprovativo.');
-                    return;
-                  }
-                  setSelectedProofTx(null);
-                }}
-                className="flex-1 py-2.5 bg-emerald-600 text-white font-bold text-xs rounded-xl hover:bg-emerald-500"
-              >
-                Aprovar Agora
-              </button>
-              <button
-                onClick={() => setSelectedProofTx(null)}
-                className="py-2.5 px-4 bg-neutral-800 text-neutral-300 font-bold text-xs rounded-xl hover:bg-neutral-700"
-              >
-                Fechar
-              </button>
+              <div className="flex flex-wrap gap-2">
+                {safeUrl && (
+                  <a
+                    href={safeUrl}
+                    download={`comprovativo-${selectedProofTx.reference || selectedProofTx.id}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="py-2.5 px-4 bg-neutral-800 text-yellow-400 font-bold text-xs rounded-xl hover:bg-neutral-700 flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Descarregar Ficheiro
+                  </a>
+                )}
+                {selectedProofTx.status === 'Em validação' && (
+                  <button
+                    onClick={async () => {
+                      const res = await adminApproveDeposit(selectedProofTx.id);
+                      if (!res.ok) {
+                        setAdminActionError(res.error || 'Erro ao aprovar comprovativo.');
+                        return;
+                      }
+                      setSelectedProofTx(null);
+                    }}
+                    className="flex-1 py-2.5 bg-emerald-600 text-white font-bold text-xs rounded-xl hover:bg-emerald-500"
+                  >
+                    Aprovar Agora
+                  </button>
+                )}
+                <button
+                  onClick={() => setSelectedProofTx(null)}
+                  className="py-2.5 px-4 bg-neutral-800 text-neutral-300 font-bold text-xs rounded-xl hover:bg-neutral-700 ml-auto"
+                >
+                  Fechar
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* BONUS CONFIRMATION MODAL */}
       {bonusConfirmOpen && selectedBonusPlayer && (
@@ -3631,47 +4862,51 @@ export const AdminPanel: React.FC = () => {
               </p>
             </div>
 
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setWithdrawSendWithCredit(false)}
-                  className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
-                    !withdrawSendWithCredit
-                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  <span className="block">Liberar Saldo Atual</span>
-                  <span className="text-[10px] font-medium opacity-80">Mostra botão de saque</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWithdrawSendWithCredit(true)}
-                  className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
-                    withdrawSendWithCredit
-                      ? 'bg-yellow-500/20 border-yellow-400 text-yellow-200'
-                      : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
-                  }`}
-                >
-                  <span className="block">Enviar Valor + Saque</span>
-                  <span className="text-[10px] font-medium opacity-80">Credita &amp; libera saque</span>
-                </button>
-              </div>
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawSendWithCredit(false)}
+                    className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
+                      !withdrawSendWithCredit
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                        : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <span className="block">Liberar Saldo Atual (Fixo 24h)</span>
+                    <span className="text-[10px] font-medium opacity-80">Define o valor exato do botão</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawSendWithCredit(true)}
+                    className={`py-2 px-3 rounded-xl text-xs font-black border text-left transition-all ${
+                      withdrawSendWithCredit
+                        ? 'bg-yellow-500/20 border-yellow-400 text-yellow-200'
+                        : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    <span className="block">Enviar Valor + Saque (24h)</span>
+                    <span className="text-[10px] font-medium opacity-80">Credita &amp; libera saque fixo</span>
+                  </button>
+                </div>
 
-              {withdrawSendWithCredit && (
                 <div className="p-3 rounded-xl bg-neutral-950 border border-yellow-500/30 space-y-2.5">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
-                        Moeda
+                        Moeda do Botão
                       </label>
                       <select
                         value={withdrawSendCurrency}
                         onChange={(e) => {
                           const nextCur = e.target.value as Currency;
                           setWithdrawSendCurrency(nextCur);
-                          setWithdrawSendAmount(nextCur === 'KZ' ? 5000 : 10);
+                          if (!withdrawSendWithCredit && withdrawTargetPlayer) {
+                            const bal = nextCur === 'KZ' ? withdrawTargetPlayer.kzBalance : withdrawTargetPlayer.usdtBalance;
+                            setWithdrawSendAmount(bal > 0 ? (nextCur === 'KZ' ? Math.floor(bal) : Number(bal.toFixed(2))) : nextCur === 'KZ' ? 5000 : 10);
+                          } else {
+                            setWithdrawSendAmount(nextCur === 'KZ' ? 5000 : 10);
+                          }
                         }}
                         className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white font-bold focus:outline-none focus:border-yellow-500"
                       >
@@ -3681,7 +4916,7 @@ export const AdminPanel: React.FC = () => {
                     </div>
                     <div>
                       <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
-                        Valor a Enviar
+                        {withdrawSendWithCredit ? 'Valor a Enviar' : 'Valor Fixo do Saque'}
                       </label>
                       <input
                         type="number"
@@ -3701,13 +4936,15 @@ export const AdminPanel: React.FC = () => {
                       type="text"
                       value={withdrawSendReason}
                       onChange={(e) => setWithdrawSendReason(e.target.value)}
-                      placeholder="Ex: Prémio liberado para saque bancário"
+                      placeholder="Ex: Saque liberado (válido por 24h)"
                       className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2.5 py-2 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-yellow-500"
                     />
                   </div>
+                  <p className="text-[10px] text-neutral-400">
+                    O botão &ldquo;Sacar Valor&rdquo; fica visível por no máximo 24h com este valor fixo e não soma ganhos de partidas.
+                  </p>
                 </div>
-              )}
-            </div>
+              </div>
 
             {withdrawModalFeedback && (
               <div
@@ -3763,11 +5000,12 @@ export const AdminPanel: React.FC = () => {
                 type="button"
                 disabled={
                   busyActionId === `withdraw_access_${withdrawTargetPlayer.id}` ||
-                  (withdrawSendWithCredit && (!Number.isFinite(withdrawSendAmount) || withdrawSendAmount <= 0))
+                  !Number.isFinite(withdrawSendAmount) ||
+                  withdrawSendAmount <= 0
                 }
                 onClick={async () => {
-                  if (withdrawSendWithCredit && (!Number.isFinite(withdrawSendAmount) || withdrawSendAmount <= 0)) {
-                    setWithdrawModalFeedback({ type: 'err', text: 'Indique um valor válido para enviar.' });
+                  if (!Number.isFinite(withdrawSendAmount) || withdrawSendAmount <= 0) {
+                    setWithdrawModalFeedback({ type: 'err', text: 'Indique um valor válido para o saque.' });
                     return;
                   }
                   setWithdrawModalFeedback(null);
@@ -3775,8 +5013,9 @@ export const AdminPanel: React.FC = () => {
                   const res = await adminSendWithdrawToPlayer({
                     userId: withdrawTargetPlayer.id,
                     enabled: true,
-                    amount: withdrawSendWithCredit ? withdrawSendAmount : undefined,
-                    currency: withdrawSendWithCredit ? withdrawSendCurrency : undefined,
+                    amount: withdrawSendAmount,
+                    currency: withdrawSendCurrency,
+                    creditBalance: withdrawSendWithCredit,
                     reason: withdrawSendReason.trim() || undefined
                   });
                   setBusyActionId(null);
@@ -3789,6 +5028,8 @@ export const AdminPanel: React.FC = () => {
                       ? {
                           ...prev,
                           withdrawEnabled: true,
+                          withdrawAllowedAmount: withdrawSendAmount,
+                          withdrawAllowedCurrency: withdrawSendCurrency,
                           kzBalance:
                             withdrawSendWithCredit && withdrawSendCurrency === 'KZ'
                               ? prev.kzBalance + withdrawSendAmount
@@ -3803,8 +5044,8 @@ export const AdminPanel: React.FC = () => {
                   setWithdrawModalFeedback({
                     type: 'ok',
                     text: withdrawSendWithCredit
-                      ? `Enviado ${withdrawSendAmount.toLocaleString('pt-AO')} ${withdrawSendCurrency === 'KZ' ? 'Kz' : 'USDT'} e botão de Saque liberado para ${withdrawTargetPlayer.name}!`
-                      : `Botão de Saque enviado e ativo na tela de ${withdrawTargetPlayer.name}!`
+                      ? `Enviado ${withdrawSendAmount.toLocaleString('pt-AO')} ${withdrawSendCurrency === 'KZ' ? 'Kz' : 'USDT'} e botão fixo (24h) liberado para ${withdrawTargetPlayer.name}!`
+                      : `Botão de Saque fixo de ${withdrawSendAmount.toLocaleString('pt-AO')} ${withdrawSendCurrency === 'KZ' ? 'Kz' : 'USDT'} liberado por 24h para ${withdrawTargetPlayer.name}!`
                   });
                 }}
                 className="flex-1 py-2.5 bg-gradient-to-r from-emerald-500 to-yellow-500 text-black font-black text-xs rounded-xl hover:brightness-110 disabled:opacity-50"
@@ -3813,7 +5054,291 @@ export const AdminPanel: React.FC = () => {
                   ? 'A enviar...'
                   : withdrawSendWithCredit
                     ? 'Enviar Valor & Saque'
-                    : 'Enviar Botão de Saque'}
+                    : 'Liberar Saque Fixo (24h)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tabuleiros Gratuitos por Jogador (Admin) */}
+      {themesTargetPlayer && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-neutral-900 border border-purple-500/50 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl my-auto">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-400/50 flex items-center justify-center text-purple-300">
+                  <Palette className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="font-black text-white text-base">
+                    Tabuleiros Gratuitos · {themesTargetPlayer.name}
+                  </h4>
+                  <p className="text-xs text-neutral-400">
+                    Desbloqueie ou remova tabuleiros premium sem pagamento para este jogador. Os preços para outros jogadores mantêm-se.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setThemesModalPlayerId(null)}
+                className="text-neutral-400 hover:text-white font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            {themesFeedback && (
+              <div
+                className={`p-2.5 rounded-xl border text-xs font-bold ${
+                  themesFeedback.type === 'ok'
+                    ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                    : 'bg-red-950/70 border-red-500/60 text-red-300'
+                }`}
+              >
+                {themesFeedback.text}
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              {BOARD_THEME_LIST.filter((t) => t.id !== 'classic').map((theme) => {
+                const isUnlocked = (themesTargetPlayer.unlockedThemes || ['classic']).includes(theme.id);
+                const busy = busyActionId === `theme_${themesTargetPlayer.id}_${theme.id}`;
+                return (
+                  <div
+                    key={theme.id}
+                    className="flex items-center justify-between gap-3 p-3 rounded-xl bg-neutral-950 border border-neutral-800"
+                  >
+                    <div>
+                      <span className="font-bold text-white text-xs block">{theme.name}</span>
+                      <span className="text-[10px] text-neutral-400">
+                        Preço normal: {theme.priceKz.toLocaleString('pt-AO')} Kz / {theme.priceUsdt} USDT
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setThemesFeedback(null);
+                        setBusyActionId(`theme_${themesTargetPlayer.id}_${theme.id}`);
+                        const res = await adminTogglePlayerTheme({
+                          userId: themesTargetPlayer.id,
+                          themeId: theme.id,
+                          unlocked: !isUnlocked
+                        });
+                        setBusyActionId(null);
+                        if (!res.ok) {
+                          setThemesFeedback({ type: 'err', text: res.error || 'Erro ao atualizar tabuleiro.' });
+                          return;
+                        }
+                        setThemesFeedback({
+                          type: 'ok',
+                          text: !isUnlocked
+                            ? `${theme.name} desbloqueado gratuitamente para ${themesTargetPlayer.name}.`
+                            : `Desbloqueio de ${theme.name} removido para ${themesTargetPlayer.name}.`
+                        });
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-black border transition-all disabled:opacity-50 ${
+                        isUnlocked
+                          ? 'bg-emerald-600 text-white border-emerald-400 hover:bg-red-700 hover:border-red-500'
+                          : 'bg-neutral-800 text-neutral-300 border-neutral-700 hover:bg-purple-600 hover:text-white hover:border-purple-400'
+                      }`}
+                    >
+                      {busy ? '...' : isUnlocked ? 'Desbloqueado ✓ (Remover)' : 'Desbloquear Grátis'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {(() => {
+              const playerLogs = themeGrantHistoryList.filter((l) => l.userId === themesTargetPlayer.id).slice(0, 8);
+              if (playerLogs.length === 0) return null;
+              return (
+                <div className="pt-2 border-t border-neutral-800 space-y-1.5">
+                  <span className="text-[10px] font-black uppercase text-neutral-400 block">
+                    Histórico de Desbloqueios deste Jogador
+                  </span>
+                  <div className="max-h-32 overflow-y-auto space-y-1 text-[11px]">
+                    {playerLogs.map((l) => (
+                      <div key={l.id} className="flex items-center justify-between gap-2 text-neutral-300 bg-neutral-950 px-2.5 py-1.5 rounded-lg border border-neutral-800/80">
+                        <span>
+                          <b className={l.action === 'GRANT' ? 'text-emerald-400' : 'text-red-400'}>
+                            {l.action === 'GRANT' ? 'Liberou' : 'Removeu'}
+                          </b>{' '}
+                          {l.themeName} · <span className="text-neutral-500">{l.grantedBy}</span>
+                        </span>
+                        <span className="text-[10px] text-neutral-500">{l.createdAt}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Modal Ajustar Ganhos Válidos do Jogador (Admin) */}
+      {adjustTargetPlayer && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-amber-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h4 className="font-black text-white text-base">
+                  Ajustar Ganhos do Jogador · {adjustTargetPlayer.name}
+                </h4>
+                <p className="text-xs text-neutral-400">
+                  Define os ganhos válidos mantendo os valores originais arquivados em auditoria.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdjustTargetPlayer(null)}
+                className="text-neutral-400 hover:text-white font-bold px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 text-xs space-y-1 text-neutral-300">
+              <div>
+                Ganhos válidos atuais: <b className="text-emerald-400">{Number(adjustTargetPlayer.totalEarnedKz ?? 0).toLocaleString('pt-AO')} Kz</b> · Saldo real atual: <b className="text-cyan-300">{Number(adjustTargetPlayer.kzBalance ?? 0).toLocaleString('pt-AO')} Kz</b> · Vitórias: <b>{adjustTargetPlayer.wins}</b>
+              </div>
+              {adjustTargetPlayer.originalEarnedKz !== null && adjustTargetPlayer.originalEarnedKz !== undefined && (
+                <div className="text-[11px] text-neutral-400">
+                  Valor original preservado: <b>{adjustTargetPlayer.originalEarnedKz.toLocaleString('pt-AO')} Kz</b> ({adjustTargetPlayer.originalWins ?? adjustTargetPlayer.wins} vitórias)
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                    Ganhos Válidos (Kz)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={adjustNewEarnedKz}
+                    onChange={(e) => setAdjustNewEarnedKz(Math.max(0, Number(e.target.value)))}
+                    className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-white font-bold tabular-nums focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                    Vitórias Válidas
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={adjustNewWins}
+                    onChange={(e) => setAdjustNewWins(e.target.value)}
+                    className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-white font-bold tabular-nums focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-neutral-950 border border-neutral-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs font-bold text-neutral-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={adjustAlsoBalance}
+                      onChange={(e) => setAdjustAlsoBalance(e.target.checked)}
+                      className="rounded accent-amber-500"
+                    />
+                    Ajustar também Saldo Real (Kz)
+                  </label>
+                  {adjustAlsoBalance && (
+                    <button
+                      type="button"
+                      onClick={() => setAdjustNewBalanceKz(adjustNewEarnedKz)}
+                      className="text-[10px] font-bold text-amber-400 hover:text-amber-300"
+                    >
+                      Igualar aos ganhos ({adjustNewEarnedKz.toLocaleString('pt-AO')} Kz)
+                    </button>
+                  )}
+                </div>
+                {adjustAlsoBalance && (
+                  <div>
+                    <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                      Novo Saldo Real (Kz)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={adjustNewBalanceKz}
+                      onChange={(e) => setAdjustNewBalanceKz(Math.max(0, Number(e.target.value)))}
+                      className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-cyan-300 font-bold tabular-nums focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-neutral-400 uppercase block mb-1">
+                  Motivo da Auditoria
+                </label>
+                <input
+                  type="text"
+                  value={adjustReason}
+                  onChange={(e) => setAdjustReason(e.target.value)}
+                  className="w-full bg-neutral-950 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+            </div>
+
+            {adjustFeedback && (
+              <div
+                className={`p-2.5 rounded-xl border text-xs font-bold ${
+                  adjustFeedback.type === 'ok'
+                    ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                    : 'bg-red-950/70 border-red-500/60 text-red-300'
+                }`}
+              >
+                {adjustFeedback.text}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setAdjustTargetPlayer(null)}
+                className="flex-1 py-2.5 rounded-xl bg-neutral-800 text-neutral-300 font-bold text-xs hover:bg-neutral-700"
+              >
+                Fechar
+              </button>
+              <button
+                type="button"
+                disabled={busyActionId === `adj_${adjustTargetPlayer.id}`}
+                onClick={async () => {
+                  setAdjustFeedback(null);
+                  setBusyActionId(`adj_${adjustTargetPlayer.id}`);
+                  const parsedWins = adjustNewWins.trim() !== '' ? Number(adjustNewWins) : undefined;
+                  const res = await adminAdjustPlayerEarnings({
+                    userId: adjustTargetPlayer.id,
+                    newEarnedKz: adjustNewEarnedKz,
+                    newKzBalance: adjustAlsoBalance ? adjustNewBalanceKz : undefined,
+                    newWins: Number.isFinite(parsedWins) ? parsedWins : undefined,
+                    reason: adjustReason.trim() || 'Ajuste administrativo de ganhos válidos'
+                  });
+                  setBusyActionId(null);
+                  if (!res.ok) {
+                    setAdjustFeedback({ type: 'err', text: res.error || 'Erro ao ajustar ganhos.' });
+                    return;
+                  }
+                  setAdjustFeedback({
+                    type: 'ok',
+                    text: adjustAlsoBalance
+                      ? `Ganhos válidos (${adjustNewEarnedKz.toLocaleString('pt-AO')} Kz) e saldo real (${adjustNewBalanceKz.toLocaleString('pt-AO')} Kz) atualizados em auditoria.`
+                      : `Ganhos válidos atualizados para ${adjustNewEarnedKz.toLocaleString('pt-AO')} Kz e registados em auditoria.`
+                  });
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black text-xs disabled:opacity-50"
+              >
+                {busyActionId === `adj_${adjustTargetPlayer.id}` ? 'A guardar...' : 'Confirmar Ajuste'}
               </button>
             </div>
           </div>

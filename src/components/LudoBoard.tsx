@@ -8,7 +8,8 @@ import {
   GOAL_COORD,
   COLOR_HEX,
   COLOR_NAMES,
-  SAFE_CELLS
+  SAFE_CELLS,
+  getNextPosition
 } from '../utils/ludoRules';
 import { PlayerColor, Piece, BoardThemeId } from '../types';
 import {
@@ -21,13 +22,16 @@ import {
   Flame,
   Copy,
   Check,
+  CheckCircle2,
   Share2,
   Play,
+  Pause,
   Users,
   Bot,
   Palette,
   Volume2,
-  Shield
+  Shield,
+  X
 } from 'lucide-react';
 import { Dice3D, FACE_ORIENTATIONS } from './Dice3D';
 import { AvatarMonster, MonsterAuraKind } from './DiceMonsterAura';
@@ -269,6 +273,8 @@ export const LudoBoard: React.FC = () => {
     releaseAdminSeatToBot,
     startMatch,
     restartMatch,
+    pauseMatch,
+    resumeMatch,
     rollDice,
     movePiece,
     respondSurrenderOffer,
@@ -276,17 +282,26 @@ export const LudoBoard: React.FC = () => {
     leaveCurrentRoom,
     invitePlayerToRoom,
     platformConfig,
-    isAdminUnlocked
+    isAdminUnlocked,
+    matchConfirmation,
+    clearMatchConfirmation,
+    roomError,
+    clearRoomError
   } = useGame();
 
   const [chatInput, setChatInput] = useState('');
   const [showVictoryConfetti, setShowVictoryConfetti] = useState(false);
   const [copiedCode, setCopiedCode] = useState<'code' | 'link' | null>(null);
   const [showThemesModal, setShowThemesModal] = useState(false);
+  const [confirmForfeitModal, setConfirmForfeitModal] = useState<'restart' | 'leave' | null>(null);
+  const [pauseNowMs, setPauseNowMs] = useState<number>(() => Date.now());
   const [diceSound, setDiceSound] = useState<DiceSoundPreset>(() => soundManager.getDiceSoundPreset());
   const [invitePlayerQuery, setInvitePlayerQuery] = useState('');
   const [inviteSending, setInviteSending] = useState(false);
   const [inviteFeedback, setInviteFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [animatedPosMap, setAnimatedPosMap] = useState<Record<string, number>>({});
+  const animPrevPosRef = useRef<Record<string, number>>({});
+  const animTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
   // Board reference and 60fps 3D rigid-body dice physics state (direct-DOM GPU transforms)
   const boardRef = useRef<HTMLDivElement>(null);
@@ -390,9 +405,16 @@ export const LudoBoard: React.FC = () => {
 
   const myPlayer = selectedRoom?.players.find(p => p.userId === currentUser.id) || null;
   const myColor: PlayerColor | null = myPlayer?.color || null;
+  const isGamePaused = Boolean(
+    selectedRoom &&
+    selectedRoom.status === 'PLAYING' &&
+    !selectedRoom.boardState.winner &&
+    selectedRoom.pauseState?.isPaused
+  );
   const isMyTurn =
     Boolean(selectedRoom) &&
     selectedRoom?.status === 'PLAYING' &&
+    !isGamePaused &&
     Boolean(myColor) &&
     selectedRoom?.boardState.currentTurnColor === myColor &&
     !myPlayer?.botAutoPlay;
@@ -815,8 +837,118 @@ export const LudoBoard: React.FC = () => {
         if (t) clearTimeout(t);
       });
       if (skillTimerRef.current) clearTimeout(skillTimerRef.current);
+      Object.values(animTimersRef.current).forEach(t => clearInterval(t));
+      animTimersRef.current = {};
     };
   }, []);
+
+  // Auto-dismiss match debit confirmation after 7 seconds
+  useEffect(() => {
+    if (!matchConfirmation) return;
+    const t = setTimeout(() => {
+      clearMatchConfirmation();
+    }, 7000);
+    return () => clearTimeout(t);
+  }, [matchConfirmation?.id, clearMatchConfirmation]);
+
+  // Live 1s clock while match is paused so elapsed/remaining timers count smoothly
+  useEffect(() => {
+    if (!isGamePaused) return;
+    setPauseNowMs(Date.now());
+    const id = setInterval(() => setPauseNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isGamePaused, selectedRoom?.pauseState?.pausedAtMs]);
+
+  // Visible step-by-step pawn hopping animation across cells (for both bots & players)
+  useEffect(() => {
+    if (!selectedRoom) {
+      Object.values(animTimersRef.current).forEach(t => clearInterval(t));
+      animTimersRef.current = {};
+      animPrevPosRef.current = {};
+      setAnimatedPosMap({});
+      return;
+    }
+
+    const activeKeys = new Set<string>();
+    const immediateUpdates: Record<string, number> = {};
+
+    for (const p of selectedRoom.players) {
+      for (const pc of p.pieces) {
+        const key = `${selectedRoom.id}_${p.color}_${pc.id}`;
+        activeKeys.add(key);
+        const prevPos = animPrevPosRef.current[key];
+
+        if (prevPos === undefined) {
+          animPrevPosRef.current[key] = pc.position;
+          immediateUpdates[key] = pc.position;
+          continue;
+        }
+
+        if (prevPos === pc.position) {
+          continue;
+        }
+
+        animPrevPosRef.current[key] = pc.position;
+
+        if (animTimersRef.current[key]) {
+          clearInterval(animTimersRef.current[key]);
+          delete animTimersRef.current[key];
+        }
+
+        // Compute cell-by-cell forward steps when moving on track/home straight (up to 6 steps)
+        const steps: number[] = [];
+        if (prevPos >= 0 && pc.position >= 0) {
+          let cursor = prevPos;
+          for (let s = 1; s <= 6; s++) {
+            const nxt = getNextPosition(
+              { id: pc.id, color: p.color, position: cursor, expression: pc.expression },
+              1
+            );
+            if (nxt === cursor) break;
+            steps.push(nxt);
+            cursor = nxt;
+            if (nxt === pc.position) break;
+          }
+        }
+
+        if (steps.length > 1 && steps[steps.length - 1] === pc.position) {
+          let idx = 0;
+          immediateUpdates[key] = steps[0];
+          idx = 1;
+          animTimersRef.current[key] = setInterval(() => {
+            if (idx >= steps.length) {
+              clearInterval(animTimersRef.current[key]);
+              delete animTimersRef.current[key];
+              return;
+            }
+            const nextStepPos = steps[idx++];
+            setAnimatedPosMap(prev => ({ ...prev, [key]: nextStepPos }));
+            if (idx >= steps.length) {
+              clearInterval(animTimersRef.current[key]);
+              delete animTimersRef.current[key];
+            }
+          }, 115);
+        } else {
+          immediateUpdates[key] = pc.position;
+        }
+      }
+    }
+
+    // Clean up stale keys
+    for (const oldKey of Object.keys(animPrevPosRef.current)) {
+      if (!activeKeys.has(oldKey)) {
+        delete animPrevPosRef.current[oldKey];
+        if (animTimersRef.current[oldKey]) {
+          clearInterval(animTimersRef.current[oldKey]);
+          delete animTimersRef.current[oldKey];
+        }
+      }
+    }
+
+    if (Object.keys(immediateUpdates).length > 0) {
+      setAnimatedPosMap(prev => ({ ...prev, ...immediateUpdates }));
+    }
+  }, [selectedRoom?.id, selectedRoom?.players]);
 
   // Trigger confetti when someone wins the match
   useEffect(() => {
@@ -1118,10 +1250,38 @@ export const LudoBoard: React.FC = () => {
             <span className="sm:hidden">Tabuleiros</span>
           </button>
 
+          {selectedRoom.status === 'PLAYING' && !boardState.winner && (
+            isGamePaused ? (
+              <button
+                type="button"
+                onClick={resumeMatch}
+                title="Continuar a partida"
+                className="text-xs px-3 py-1.5 rounded-lg border border-emerald-400 bg-emerald-600 text-white hover:bg-emerald-500 flex items-center gap-1.5 font-bold transition-colors"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                <span>Continuar</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={pauseMatch}
+                title="Pausar a partida"
+                className="text-xs px-3 py-1.5 rounded-lg border border-amber-500/50 bg-neutral-900 text-amber-300 hover:text-white hover:bg-neutral-800 flex items-center gap-1.5 font-bold transition-colors"
+              >
+                <Pause className="w-3.5 h-3.5" />
+                <span>Pausar</span>
+              </button>
+            )
+          )}
+
           <button
             onClick={() => {
-              setShowVictoryConfetti(false);
-              restartMatch();
+              if (selectedRoom.status === 'PLAYING' && !boardState.winner) {
+                setConfirmForfeitModal('restart');
+              } else {
+                setShowVictoryConfetti(false);
+                restartMatch(false);
+              }
             }}
             title="Recomeçar Partida nesta mesa"
             className="text-xs px-3 py-1.5 rounded-lg border border-yellow-500/40 bg-neutral-900 text-yellow-400 hover:text-white hover:bg-neutral-800 flex items-center gap-1.5 font-bold transition-colors"
@@ -1131,13 +1291,55 @@ export const LudoBoard: React.FC = () => {
           </button>
 
           <button
-            onClick={leaveCurrentRoom}
+            onClick={() => {
+              if (selectedRoom.status === 'PLAYING' && !boardState.winner) {
+                setConfirmForfeitModal('leave');
+              } else {
+                leaveCurrentRoom();
+              }
+            }}
             className="text-xs px-3 py-1.5 rounded-lg border border-neutral-700 bg-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-700"
           >
             Sair da Mesa
           </button>
         </div>
       </div>
+
+      {/* Room Error Banner */}
+      {roomError && (
+        <div className="mb-4 p-3 rounded-xl bg-red-950/85 border border-red-500/70 text-red-100 flex items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{roomError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearRoomError}
+            aria-label="Fechar aviso"
+            className="text-red-300 hover:text-white p-1 rounded"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Match Start & Stake Debit Confirmation Banner */}
+      {matchConfirmation && matchConfirmation.roomCode === selectedRoom.code && (
+        <div className="mb-4 p-3.5 rounded-xl bg-emerald-950/80 border border-emerald-500/70 text-emerald-100 flex items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+            <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            <span>{matchConfirmation.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearMatchConfirmation}
+            aria-label="Fechar confirmação"
+            className="text-emerald-300 hover:text-white p-1 rounded"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Exclusive Admin-only Bot Difficulty Bar (always visible above board on mobile & desktop; hidden from players) */}
       {isAdminUnlocked && (
@@ -1540,14 +1742,16 @@ export const LudoBoard: React.FC = () => {
             <div ref={boardRef} className="relative w-full h-full touch-none select-none">
               <LudoBoardGrid myColor={myColor} themeId={activeThemeId} />
 
-              {/* RENDER THE 2D THEMED CHARACTER PIECES WITH GPU TRANSLATE3D MOVEMENT (60FPS ZERO STUTTER) */}
+              {/* RENDER THE 2D THEMED CHARACTER PIECES WITH GPU TRANSLATE3D STEP-BY-STEP ANIMATION */}
               {(() => {
                 // Group co-located pieces on track/lanes so stacked character figures remain visible side-by-side
                 const cellGroups = new Map<string, string[]>();
                 for (const pl of players) {
                   for (const pc of pl.pieces) {
-                    if (pc.position >= 0 && pc.position <= 104) {
-                      const posKey = pc.position >= 100 ? `${pl.color}_${pc.position}` : `${pc.position}`;
+                    const key = `${selectedRoom.id}_${pl.color}_${pc.id}`;
+                    const visPos = animatedPosMap[key] ?? pc.position;
+                    if (visPos >= 0 && visPos <= 104) {
+                      const posKey = visPos >= 100 ? `${pl.color}_${visPos}` : `${visPos}`;
                       const list = cellGroups.get(posKey) || [];
                       list.push(`${pl.color}_${pc.id}`);
                       cellGroups.set(posKey, list);
@@ -1557,14 +1761,16 @@ export const LudoBoard: React.FC = () => {
 
                 return players.map((p) =>
                   p.pieces.map((piece) => {
-                    const { gridX, gridY } = getPieceGridPosition(piece);
+                    const animKey = `${selectedRoom.id}_${p.color}_${piece.id}`;
+                    const visualPosition = animatedPosMap[animKey] ?? piece.position;
+                    const { gridX, gridY } = getPieceGridPosition({ ...piece, position: visualPosition });
                     const isEligible = isMyTurn && p.color === myColor && boardState.eligiblePieces.includes(piece.id);
-                    const isInGoal = piece.position === 200;
+                    const isInGoal = visualPosition === 200;
 
                     let stackOffsetX = 0;
                     let stackOffsetY = 0;
-                    if (piece.position >= 0 && piece.position <= 104) {
-                      const posKey = piece.position >= 100 ? `${p.color}_${piece.position}` : `${piece.position}`;
+                    if (visualPosition >= 0 && visualPosition <= 104) {
+                      const posKey = visualPosition >= 100 ? `${p.color}_${visualPosition}` : `${visualPosition}`;
                       const group = cellGroups.get(posKey) || [];
                       if (group.length > 1) {
                         const idxInGroup = group.indexOf(`${p.color}_${piece.id}`);
@@ -1589,7 +1795,7 @@ export const LudoBoard: React.FC = () => {
                           width: `${100 / 15}%`,
                           height: `${100 / 15}%`,
                           transform: `translate3d(${gridX * 100}%, ${gridY * 100}%, 0)`,
-                          transition: 'transform 85ms cubic-bezier(0.22, 1, 0.36, 1)',
+                          transition: 'transform 110ms cubic-bezier(0.22, 1, 0.36, 1)',
                           willChange: 'transform'
                         }}
                       >
@@ -1943,6 +2149,57 @@ export const LudoBoard: React.FC = () => {
                   )}
                 </div>
               )}
+              {/* MATCH PAUSED OVERLAY */}
+              {isGamePaused && selectedRoom.pauseState && (
+                <div className="absolute inset-0 z-40 bg-black/82 backdrop-blur-[2px] flex items-center justify-center p-4">
+                  {(() => {
+                    const pState = selectedRoom.pauseState!;
+                    const elapsedSec = Math.max(
+                      0,
+                      Math.floor((pauseNowMs - (pState.pausedAtMs || pauseNowMs)) / 1000)
+                    );
+                    const elapsedMm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+                    const elapsedSs = String(elapsedSec % 60).padStart(2, '0');
+                    const remSec = pState.expiresAtMs
+                      ? Math.max(0, Math.ceil((pState.expiresAtMs - pauseNowMs) / 1000))
+                      : null;
+                    const remMm = remSec !== null ? String(Math.floor(remSec / 60)).padStart(2, '0') : '';
+                    const remSs = remSec !== null ? String(remSec % 60).padStart(2, '0') : '';
+                    const isBotMatch = players.some((pl) => pl.isBot || pl.botAutoPlay);
+                    const myPauseUsed = pState.pauseCounts?.[currentUser.id] || 0;
+                    return (
+                      <div className="max-w-sm w-full bg-neutral-950/95 border-2 border-amber-400 rounded-2xl p-5 text-center shadow-2xl space-y-3.5">
+                        <div className="w-12 h-12 mx-auto rounded-full bg-amber-500/20 border border-amber-400 flex items-center justify-center text-amber-300">
+                          <Pause className="w-6 h-6" />
+                        </div>
+                        <div>
+                          <span className="text-[10px] uppercase tracking-widest text-amber-400 font-black block">
+                            CRONÓMETRO & DADO BLOQUEADOS
+                          </span>
+                          <h3 className="text-xl font-black text-white mt-0.5">Jogo em pausa</h3>
+                          <p className="text-xs text-neutral-300 mt-1">
+                            Pausado por <b className="text-yellow-300">{pState.pausedByName || 'Jogador'}</b> · Tempo em pausa:{' '}
+                            <span className="font-mono font-bold text-white">{elapsedMm}:{elapsedSs}</span>
+                          </p>
+                          {isBotMatch && remSec !== null && (
+                            <p className="text-[11px] text-amber-300/90 mt-1 font-semibold">
+                              Retoma automática em <span className="font-mono font-bold">{remMm}:{remSs}</span> · Pausas usadas: {myPauseUsed}/3
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={resumeMatch}
+                          className="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-emerald-500 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 hover:brightness-110 shadow-lg"
+                        >
+                          <Play className="w-4 h-4 fill-white" />
+                          Continuar
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1956,6 +2213,10 @@ export const LudoBoard: React.FC = () => {
                   {selectedRoom.status === 'WAITING' ? (
                     <span className="text-yellow-400">
                       Aguardando amigo entrar com o código {selectedRoom.code}...
+                    </span>
+                  ) : isGamePaused ? (
+                    <span className="text-amber-300">
+                      ⏸️ Jogo em pausa por {selectedRoom.pauseState?.pausedByName || 'Jogador'}. Clique em Continuar para jogar.
                     </span>
                   ) : isMyTurn ? (
                     boardState.hasRolled ? (
@@ -2146,6 +2407,56 @@ export const LudoBoard: React.FC = () => {
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>Jogar Novamente</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Active Match Forfeit Confirmation Modal (Recomeçar / Sair da Mesa) */}
+      {confirmForfeitModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-sm w-full bg-neutral-950 border-2 border-red-500/80 rounded-2xl p-5 text-center shadow-2xl space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-full bg-red-600/20 border border-red-500 flex items-center justify-center text-red-400">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-base font-black text-white">
+                {confirmForfeitModal === 'restart' ? 'Recomeçar Partida?' : 'Sair da Mesa?'}
+              </h3>
+              <p className="text-xs text-neutral-300 leading-relaxed">
+                {confirmForfeitModal === 'restart'
+                  ? `Se recomeçar, perde a aposta de ${betAmount.toLocaleString('pt-AO')} ${
+                      currency === 'KZ' ? 'Kz' : 'USDT'
+                    }. Deseja continuar?`
+                  : `Se sair da mesa durante a partida, perde a aposta de ${betAmount.toLocaleString('pt-AO')} ${
+                      currency === 'KZ' ? 'Kz' : 'USDT'
+                    } e conta como derrota. Deseja continuar?`}
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmForfeitModal(null)}
+                className="py-2.5 px-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 font-bold text-xs"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmForfeitModal;
+                  setConfirmForfeitModal(null);
+                  if (action === 'restart') {
+                    setShowVictoryConfetti(false);
+                    restartMatch(true);
+                  } else {
+                    leaveCurrentRoom();
+                  }
+                }}
+                className="py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-xs uppercase tracking-wider"
+              >
+                Continuar e Assumir
               </button>
             </div>
           </div>
